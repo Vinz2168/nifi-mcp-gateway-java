@@ -1,0 +1,101 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>io.vlombardo.nifi.mcp</groupId>
+    <artifactId>nifi-mcp-gateway</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
+
+    <name>NiFi MCP Gateway</name>
+    <description>
+        Embeds a Model Context Protocol (MCP) server inside Apache NiFi as a ReportingTask.
+        The task starts an embedded Jetty server hosting the MCP Java SDK's Streamable HTTP
+        transport, exposing read-only NiFi flow inspection as MCP tools. Tool handlers call
+        back into this NiFi instance's own REST API over mTLS (client certificate supplied by
+        an existing SSLContextProvider controller service), so the same authorization rules
+        NiFi already enforces for any REST client apply unchanged.
+    </description>
+
+    <modules>
+        <module>nifi-mcp-gateway-reporting-task</module>
+        <module>nifi-mcp-gateway-nar</module>
+    </modules>
+
+    <properties>
+        <maven.compiler.release>21</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+
+        <!-- Target NiFi version. NiFi 2.x requires Java 21+; bump this to whatever
+             version you actually run (2.9.0 confirmed present on Maven Central as of Sept 2026). -->
+        <nifi.version>2.9.0</nifi.version>
+
+        <!-- Official MCP Java SDK (modelcontextprotocol/java-sdk). Verify this is
+             still the latest release on Maven Central before building. -->
+        <mcp.sdk.version>2.0.1</mcp.sdk.version>
+
+        <!-- Jetty 12 / EE10 is required because HttpServletStreamableServerTransportProvider
+             is built against jakarta.servlet (Jakarta EE 9+), not javax.servlet. -->
+        <!-- Pinned to match NiFi 2.9.0's own bundled Jetty exactly (12.1.8, EE11), confirmed by
+             running this inside the actual NiFi docker image - see README.md "Known unknowns".
+             A mismatched Jetty major/EE line here caused a NoSuchMethodError at runtime even
+             though this project's own dependency tree was internally consistent, because NiFi's
+             framework classloader chain already provides Jetty classes that shadow ours. -->
+        <jetty.version>12.1.8</jetty.version>
+
+        <jackson.version>2.18.2</jackson.version>
+
+        <nifi.nar.plugin.version>2.3.0</nifi.nar.plugin.version>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.apache.nifi</groupId>
+                <artifactId>nifi-api</artifactId>
+                <version>${nifi.version}</version>
+                <scope>provided</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.nifi</groupId>
+                <artifactId>nifi-ssl-context-service-api</artifactId>
+                <version>${nifi.version}</version>
+                <scope>provided</scope>
+            </dependency>
+            <dependency>
+                <groupId>io.modelcontextprotocol.sdk</groupId>
+                <artifactId>mcp</artifactId>
+                <version>${mcp.sdk.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.eclipse.jetty</groupId>
+                <artifactId>jetty-server</artifactId>
+                <version>${jetty.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.eclipse.jetty.ee11</groupId>
+                <artifactId>jetty-ee11-servlet</artifactId>
+                <version>${jetty.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.fasterxml.jackson.core</groupId>
+                <artifactId>jackson-databind</artifactId>
+                <version>${jackson.version}</version>
+            </dependency>
+            <!-- Jackson 3's databind (tools.jackson.core, pulled in transitively via the MCP
+                 SDK's mcp-json-jackson3) still depends on jackson-annotations under the OLD
+                 Jackson 2 groupId (annotations were never forked into a stable v3 release), at
+                 a version newer than our own Jackson 2 jackson-databind pulls in transitively.
+                 Without this override Maven's "nearest wins" mediation picks the older,
+                 incompatible transitive version and JacksonAnnotationIntrospector's static
+                 initializer throws NoClassDefFoundError at runtime (confirmed by actually
+                 running this inside NiFi - see README.md). -->
+            <dependency>
+                <groupId>com.fasterxml.jackson.core</groupId>
+                <artifactId>jackson-annotations</artifactId>
+                <version>2.22</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+</project>
