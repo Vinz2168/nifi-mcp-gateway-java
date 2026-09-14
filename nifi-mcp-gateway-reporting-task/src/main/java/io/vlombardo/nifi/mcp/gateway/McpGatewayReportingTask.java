@@ -146,6 +146,7 @@ public class McpGatewayReportingTask extends AbstractReportingTask {
         // IllegalStateException("Server must be configured with tool capabilities").
         mcpServer = McpServer.sync(transportProvider)
                 .serverInfo("nifi-mcp-gateway", "0.1.0")
+                .instructions(McpInstructions.get())
                 .jsonMapper(mcpJsonMapper)
                 .capabilities(ServerCapabilities.builder().tools(true).build())
                 .build();

@@ -401,9 +401,10 @@ public final class McpToolRegistrar {
 
         server.addTool(tool(mcpJsonMapper,
                 "delete_processor",
-                "Delete a processor. **WRITE OPERATION**.",
+                "Delete a processor. **WRITE OPERATION**. If the processor is running, it is stopped automatically "
+                        + "first (best-effort, with a short wait) - no need to call stop_processor yourself beforehand.",
                 schema(req("processor_id", "string"), req("version", "integer")),
-                (exchange, request) -> jsonResult(jacksonMapper, client.deleteProcessor(stringArg(request, "processor_id"), longArg(request, "version")))
+                (exchange, request) -> jsonResult(jacksonMapper, client.deleteProcessorSafely(stringArg(request, "processor_id"), longArg(request, "version")))
         ));
 
         server.addTool(tool(mcpJsonMapper,
@@ -421,10 +422,11 @@ public final class McpToolRegistrar {
 
         server.addTool(tool(mcpJsonMapper,
                 "delete_connection",
-                "Delete a connection. **WRITE OPERATION**. Connections with queued flowfiles cannot be deleted - "
-                        + "check with check_connection_queue() first, or use empty_connection_queue().",
+                "Delete a connection. **WRITE OPERATION**. If the queue has flowfiles, they are dropped automatically "
+                        + "first (best-effort, with a short wait; permanently deletes them) - no need to call "
+                        + "empty_connection_queue() yourself beforehand.",
                 schema(req("connection_id", "string"), req("version", "integer")),
-                (exchange, request) -> jsonResult(jacksonMapper, client.deleteConnection(stringArg(request, "connection_id"), longArg(request, "version")))
+                (exchange, request) -> jsonResult(jacksonMapper, client.deleteConnectionSafely(stringArg(request, "connection_id"), longArg(request, "version")))
         ));
 
         server.addTool(tool(mcpJsonMapper,
@@ -469,9 +471,11 @@ public final class McpToolRegistrar {
 
         server.addTool(tool(mcpJsonMapper,
                 "delete_controller_service",
-                "Delete a controller service. **WRITE OPERATION**. Must be DISABLED and unreferenced by any processor.",
+                "Delete a controller service. **WRITE OPERATION**. Must be unreferenced by any processor. If the "
+                        + "service is enabled, it is disabled automatically first (best-effort, with a short wait) - "
+                        + "no need to call disable_controller_service() yourself beforehand.",
                 schema(req("service_id", "string"), req("version", "integer")),
-                (exchange, request) -> jsonResult(jacksonMapper, client.deleteControllerService(stringArg(request, "service_id"), longArg(request, "version")))
+                (exchange, request) -> jsonResult(jacksonMapper, client.deleteControllerServiceSafely(stringArg(request, "service_id"), longArg(request, "version")))
         ));
 
         server.addTool(tool(mcpJsonMapper,

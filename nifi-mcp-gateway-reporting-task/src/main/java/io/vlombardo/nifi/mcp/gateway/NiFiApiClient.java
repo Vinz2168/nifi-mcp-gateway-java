@@ -352,6 +352,33 @@ public class NiFiApiClient {
         return delete("processors/" + processorId, Map.of("version", String.valueOf(version), "disconnectedNodeAcknowledged", "false"));
     }
 
+    /**
+     * Deletes a processor, stopping it first if it is currently running. Best-effort: if the
+     * processor does not reach STOPPED within the poll budget, the delete is still attempted and
+     * fails with NiFi's own "processor is running" error, same as calling deleteProcessor directly.
+     * Always re-fetches the current revision right before the delete call, so the caller-supplied
+     * version only matters as a fallback (e.g. if the processor was already gone).
+     */
+    public JsonNode deleteProcessorSafely(final String processorId, final long version) throws IOException, InterruptedException {
+        JsonNode processor = getProcessor(processorId);
+        final String state = processor.path("component").path("state").asText(null);
+        if ("RUNNING".equals(state)) {
+            stopProcessor(processorId, processor.path("revision").path("version").asLong(version));
+            processor = waitForProcessorState(processorId, "STOPPED", 10, 500L);
+        }
+        return deleteProcessor(processorId, processor.path("revision").path("version").asLong(version));
+    }
+
+    private JsonNode waitForProcessorState(final String processorId, final String targetState, final int maxPolls, final long pollIntervalMs)
+            throws IOException, InterruptedException {
+        JsonNode processor = getProcessor(processorId);
+        for (int i = 0; i < maxPolls && !targetState.equals(processor.path("component").path("state").asText(null)); i++) {
+            Thread.sleep(pollIntervalMs);
+            processor = getProcessor(processorId);
+        }
+        return processor;
+    }
+
     public JsonNode terminateProcessor(final String processorId, final long version) throws IOException, InterruptedException {
         try {
             stopProcessor(processorId, version);
@@ -393,6 +420,44 @@ public class NiFiApiClient {
         return post("flowfile-queues/" + connectionId + "/drop-requests", mapper.createObjectNode());
     }
 
+    /**
+     * Deletes a connection, first dropping (and waiting for the drop of) any queued flowfiles -
+     * NiFi refuses to delete a connection with a non-empty queue. Best-effort: if the drop request
+     * does not finish within the poll budget, the delete is still attempted and fails with NiFi's
+     * own "queue not empty" error, same as calling deleteConnection directly.
+     */
+    public JsonNode deleteConnectionSafely(final String connectionId, final long version) throws IOException, InterruptedException {
+        final Map<String, Long> queueSize = getConnectionQueueSize(connectionId);
+        if (queueSize.getOrDefault("flowFilesQueued", 0L) > 0) {
+            emptyConnectionQueueAndWait(connectionId, 10, 500L);
+        }
+        final JsonNode connection = getConnection(connectionId);
+        return deleteConnection(connectionId, connection.path("revision").path("version").asLong(version));
+    }
+
+    /** Like emptyConnectionQueue, but polls the drop request to completion (or the poll budget) before returning. */
+    private JsonNode emptyConnectionQueueAndWait(final String connectionId, final int maxPolls, final long pollIntervalMs)
+            throws IOException, InterruptedException {
+        JsonNode dropRequest = post("flowfile-queues/" + connectionId + "/drop-requests", mapper.createObjectNode())
+                .path("dropRequest");
+        final String requestId = dropRequest.path("id").asText(null);
+        try {
+            for (int i = 0; i < maxPolls && !dropRequest.path("finished").asBoolean(false); i++) {
+                Thread.sleep(pollIntervalMs);
+                dropRequest = get("flowfile-queues/" + connectionId + "/drop-requests/" + requestId, null).path("dropRequest");
+            }
+        } finally {
+            if (requestId != null) {
+                try {
+                    delete("flowfile-queues/" + connectionId + "/drop-requests/" + requestId, null);
+                } catch (Exception ignored) {
+                    // Best-effort cleanup; the request also expires on its own, matching listQueueFlowfiles' pattern.
+                }
+            }
+        }
+        return dropRequest;
+    }
+
     // ===== Write: controller services =====
 
     public JsonNode enableControllerService(final String serviceId, final long version) throws IOException, InterruptedException {
@@ -429,6 +494,31 @@ public class NiFiApiClient {
 
     public JsonNode deleteControllerService(final String serviceId, final long version) throws IOException, InterruptedException {
         return delete("controller-services/" + serviceId, Map.of("version", String.valueOf(version), "disconnectedNodeAcknowledged", "false"));
+    }
+
+    /**
+     * Deletes a controller service, disabling it first if it is currently enabled. Best-effort: if
+     * the service does not reach DISABLED within the poll budget, the delete is still attempted and
+     * fails with NiFi's own "service is enabled" error, same as calling deleteControllerService directly.
+     */
+    public JsonNode deleteControllerServiceSafely(final String serviceId, final long version) throws IOException, InterruptedException {
+        JsonNode service = getControllerService(serviceId);
+        final String state = service.path("component").path("state").asText(null);
+        if ("ENABLED".equals(state)) {
+            disableControllerService(serviceId, service.path("revision").path("version").asLong(version));
+            service = waitForControllerServiceState(serviceId, "DISABLED", 10, 500L);
+        }
+        return deleteControllerService(serviceId, service.path("revision").path("version").asLong(version));
+    }
+
+    private JsonNode waitForControllerServiceState(final String serviceId, final String targetState, final int maxPolls, final long pollIntervalMs)
+            throws IOException, InterruptedException {
+        JsonNode service = getControllerService(serviceId);
+        for (int i = 0; i < maxPolls && !targetState.equals(service.path("component").path("state").asText(null)); i++) {
+            Thread.sleep(pollIntervalMs);
+            service = getControllerService(serviceId);
+        }
+        return service;
     }
 
     // ===== Write: process groups =====
