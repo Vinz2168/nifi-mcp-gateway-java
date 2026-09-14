@@ -394,6 +394,50 @@ public final class McpToolRegistrar {
                 schema(),
                 (exchange, request) -> jsonResult(jacksonMapper, client.listCounters())
         ));
+
+        // --- Flow-as-code: export + diff (read-only / pure - see import_flow_definition and
+        // replace_process_group_contents in the write tools for the other half) ---
+
+        server.addTool(tool(mcpJsonMapper,
+                "export_flow_definition",
+                "Download a process group's flow definition as JSON (read-only) - the same content NiFi's own "
+                        + "'Download flow definition' button produces (flowContents plus any referenced "
+                        + "controller services/parameter contexts). Returns the JSON directly in the tool "
+                        + "result: this gateway runs inside the NiFi JVM, not on your machine, so it has no "
+                        + "meaningful local disk to save to - save the result yourself wherever you keep "
+                        + "flow-as-code (e.g. a git-tracked path). Compare two exports with "
+                        + "diff_flow_definitions before reusing one via import_flow_definition or "
+                        + "replace_process_group_contents. If process_group_id is omitted, exports the NiFi "
+                        + "root process group.",
+                schema(opt("process_group_id", "string"), opt("include_referenced_services", "boolean")),
+                (exchange, request) -> {
+                    String pgId = stringArg(request, "process_group_id");
+                    if (pgId == null || pgId.isBlank()) {
+                        pgId = client.getRootProcessGroup().path("processGroupFlow").path("id").asText();
+                    }
+                    return jsonResult(jacksonMapper, client.downloadFlowDefinition(
+                            pgId, boolArg(request, "include_referenced_services", false)));
+                }
+        ));
+
+        server.addTool(tool(mcpJsonMapper,
+                "diff_flow_definitions",
+                "Structurally compare two flow definition JSON documents (as returned by "
+                        + "export_flow_definition), ignoring layout noise (position, style, bends). Matches "
+                        + "components by identifier when present on both sides, else by a stable key "
+                        + "(type+name, or connection endpoints+relationships) - so a flow re-imported into a "
+                        + "fresh process group (new identifiers throughout) still diffs sensibly against its "
+                        + "own export. Pure comparison, read-only: makes no NiFi API call, both documents must "
+                        + "be passed in directly. Use before import_flow_definition or "
+                        + "replace_process_group_contents to see exactly what would change.",
+                schema(req("flow_a", "object"), req("flow_b", "object"), opt("max_changes", "integer")),
+                (exchange, request) -> {
+                    final JsonNode a = jsonNodeArg(jacksonMapper, request, "flow_a");
+                    final JsonNode b = jsonNodeArg(jacksonMapper, request, "flow_b");
+                    final Map<String, Object> diff = FlowDiff.diff(a, b, FlowDiff.DEFAULT_IGNORE_KEYS, intArg(request, "max_changes", 200));
+                    return jsonResult(jacksonMapper, diff);
+                }
+        ));
     }
 
     // =========================================================================================
@@ -579,6 +623,46 @@ public final class McpToolRegistrar {
                 schema(req("pg_id", "string"), req("version", "integer")),
                 phaseGate, PHASE_MODIFY,
                 (exchange, request) -> jsonResult(jacksonMapper, client.deleteProcessGroup(stringArg(request, "pg_id"), longArg(request, "version")))
+        ));
+
+        // --- Flow-as-code: import + replace (see export_flow_definition and diff_flow_definitions
+        // in the always-available tools for the read-only/pure half) ---
+
+        server.addTool(tool(mcpJsonMapper,
+                "import_flow_definition",
+                "Create a NEW child process group from a flow definition JSON (as returned by "
+                        + "export_flow_definition). **WRITE OPERATION**. Non-destructive: always creates a new "
+                        + "process group under parent_process_group_id rather than touching any existing one "
+                        + "- the safe way to bring a flow-as-code file into NiFi, e.g. into a sandbox to "
+                        + "inspect or diff against the live flow before using replace_process_group_contents "
+                        + "on the real target.",
+                schema(req("parent_process_group_id", "string"), req("flow_definition", "object"), req("name", "string"),
+                        opt("position_x", "number"), opt("position_y", "number")),
+                phaseGate, PHASE_BUILD,
+                (exchange, request) -> {
+                    final JsonNode flowDefinition = jsonNodeArg(jacksonMapper, request, "flow_definition");
+                    return jsonResult(jacksonMapper, client.uploadFlowDefinition(
+                            stringArg(request, "parent_process_group_id"), flowDefinition, stringArg(request, "name"),
+                            doubleArg(request, "position_x", 0.0), doubleArg(request, "position_y", 0.0)));
+                }
+        ));
+
+        server.addTool(tool(mcpJsonMapper,
+                "replace_process_group_contents",
+                "Replace an EXISTING process group's entire contents with a flow definition JSON (as returned "
+                        + "by export_flow_definition). **WRITE OPERATION - DESTRUCTIVE**. NiFi refuses this if "
+                        + "the target group is under version control, or if the new definition would change "
+                        + "any processor that is currently running or any controller service that is "
+                        + "currently enabled - stop/disable those first, or prefer import_flow_definition into "
+                        + "a fresh process group instead. Use diff_flow_definitions first to see exactly what "
+                        + "would change.",
+                schema(req("pg_id", "string"), req("version", "integer"), req("flow_definition", "object")),
+                phaseGate, PHASE_MODIFY,
+                (exchange, request) -> {
+                    final JsonNode flowDefinition = jsonNodeArg(jacksonMapper, request, "flow_definition");
+                    return jsonResult(jacksonMapper, client.replaceProcessGroupContents(
+                            stringArg(request, "pg_id"), longArg(request, "version"), flowDefinition));
+                }
         ));
 
         server.addTool(tool(mcpJsonMapper,
@@ -920,6 +1004,28 @@ public final class McpToolRegistrar {
             return result;
         }
         throw new IllegalArgumentException("Expected '" + key + "' to be a JSON object");
+    }
+
+    private static boolean boolArg(final CallToolRequest request, final String key, final boolean defaultValue) {
+        final Object v = request.arguments().get(key);
+        if (v == null) {
+            return defaultValue;
+        }
+        if (v instanceof Boolean b) {
+            return b;
+        }
+        return Boolean.parseBoolean(v.toString());
+    }
+
+    /** Converts a raw JSON-object/array argument (already deserialized by the MCP SDK's own JSON mapper into a
+     * Map/List/primitive graph) into a Jackson 2 {@link JsonNode}, for tools that pass whole documents (e.g.
+     * flow definitions) rather than scalar fields. */
+    private static JsonNode jsonNodeArg(final ObjectMapper jacksonMapper, final CallToolRequest request, final String key) {
+        final Object v = request.arguments().get(key);
+        if (v == null) {
+            throw new IllegalArgumentException("'" + key + "' is required and must be a JSON object");
+        }
+        return jacksonMapper.valueToTree(v);
     }
 
     private static double doubleArg(final CallToolRequest request, final String key, final double defaultValue) {

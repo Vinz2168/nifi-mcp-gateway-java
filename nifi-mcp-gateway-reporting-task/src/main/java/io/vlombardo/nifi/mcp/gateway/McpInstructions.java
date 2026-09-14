@@ -8,8 +8,9 @@ package io.vlombardo.nifi.mcp.gateway;
  *
  * <p>Analogous in spirit to {@code nifi_mcp_server/mcp_instructions.txt} in the Python
  * {@code NiFi-MCP-Server-cloudera} project, but written against this gateway's own tool set
- * (no {@code get_flow_outline}/{@code document_nifi_flow}/flow-as-code tools here) and its own
- * behavior (auto-stop/auto-purge/auto-disable on delete, described below).
+ * (no {@code get_flow_outline}/{@code document_nifi_flow} tools here) and its own behavior
+ * (auto-stop/auto-purge/auto-disable on delete, flow-as-code tools with no local disk of their
+ * own - both described below).
  */
 public final class McpInstructions {
 
@@ -52,6 +53,19 @@ public final class McpInstructions {
                 - This auto-cleanup is best-effort with a short wait. If the processor doesn't reach \
                 STOPPED (or the service DISABLED, or the queue empty) in time, the delete still fails \
                 with NiFi's own error - check_connection_queue or get_processor_state can tell you why.
+
+                FLOW-AS-CODE
+                - export_flow_definition returns a process group's flow definition JSON directly in the tool \
+                result - this gateway runs inside the NiFi JVM, not on your machine, so it has no local disk of \
+                its own to save to. If you want it under version control, save the JSON yourself (e.g. write it \
+                to a git-tracked path with your own file tools) rather than expecting a path argument here.
+                - Before applying a previously-exported flow_definition with import_flow_definition or \
+                replace_process_group_contents, export the CURRENT state of the target and compare with \
+                diff_flow_definitions first, so you know exactly what will change.
+                - Prefer import_flow_definition (creates a new, separate process group) over \
+                replace_process_group_contents (overwrites an existing one in place) unless you specifically \
+                need to update a process group without changing its id - replace also refuses to touch a \
+                running processor or enabled controller service, so it often needs a stop/disable pass first.
 
                 BUILDING FLOWS
                 - Use start_new_flow to create a dedicated process group before adding processors, \

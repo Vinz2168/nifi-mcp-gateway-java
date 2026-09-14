@@ -556,6 +556,49 @@ public class NiFiApiClient {
         return put("process-groups/" + pgId, body);
     }
 
+    // ===== Flow-as-code: export / import / replace =====
+    //
+    // Not present in the sibling Python project - these three endpoints are new to this codebase,
+    // sourced directly from NiFi's own REST API (org.apache.nifi.web.api.ProcessGroupResource in
+    // apache/nifi), not ported from the Python client. Concept (git-friendly export/diff/import
+    // for NiFi flows) follows ms82119/NiFiMCP's flow-as-code tools, reimplemented against the raw
+    // NiFi endpoints rather than its Python client.
+
+    /** GET {id}/download: the process group's flow definition as a RegisteredFlowSnapshot JSON, suitable for
+     * returning to the caller to save wherever they like (this gateway has no meaningful "local disk" of its
+     * own - it runs inside the NiFi JVM, not on the MCP client's machine). */
+    public JsonNode downloadFlowDefinition(final String pgId, final boolean includeReferencedServices) throws IOException, InterruptedException {
+        return get("process-groups/" + pgId + "/download", Map.of("includeReferencedServices", String.valueOf(includeReferencedServices)));
+    }
+
+    /** POST {parentId}/process-groups/upload (multipart): creates a NEW child process group from a flow
+     * definition JSON (as returned by downloadFlowDefinition, or hand-built). Non-destructive - safe default
+     * for bringing a flow-as-code file into a sandbox to inspect or diff against the live flow. */
+    public JsonNode uploadFlowDefinition(final String parentId, final JsonNode flowDefinition, final String groupName,
+                                          final double positionX, final double positionY) throws IOException, InterruptedException {
+        final Map<String, String> fields = new LinkedHashMap<>();
+        fields.put("groupName", groupName);
+        fields.put("positionX", String.valueOf(positionX));
+        fields.put("positionY", String.valueOf(positionY));
+        fields.put("clientId", java.util.UUID.randomUUID().toString());
+        fields.put("disconnectedNodeAcknowledged", "false");
+        final byte[] fileBytes = mapper.writeValueAsBytes(flowDefinition);
+        return sendMultipart("process-groups/" + parentId + "/process-groups/upload", fields, "file", "flow.json", fileBytes);
+    }
+
+    /** PUT {id}/flow-contents: replaces an EXISTING process group's contents with a flow definition JSON.
+     * Destructive - NiFi itself enforces that the target group is not under version control and that the
+     * snapshot does not touch any currently-running processor or enabled controller service (fails with a
+     * clear NiFi error otherwise; this method does no client-side stop/disable, unlike the delete*Safely
+     * methods above - this one is deliberately not "safe", the caller must stop things first on purpose). */
+    public JsonNode replaceProcessGroupContents(final String pgId, final long version, final JsonNode flowDefinition) throws IOException, InterruptedException {
+        final ObjectNode body = mapper.createObjectNode();
+        body.putObject("processGroupRevision").put("version", version);
+        body.set("versionedFlowSnapshot", flowDefinition);
+        body.put("disconnectedNodeAcknowledged", false);
+        return put("process-groups/" + pgId + "/flow-contents", body);
+    }
+
     // ===== Write: ports =====
 
     public JsonNode createInputPort(final String pgId, final String name, final double positionX, final double positionY) throws IOException, InterruptedException {
@@ -823,6 +866,45 @@ public class NiFiApiClient {
         final HttpResponse<String> response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() / 100 != 2) {
             throw new NiFiApiException(method + " " + path + " failed: HTTP " + response.statusCode() + " - " + response.body(), response.statusCode());
+        }
+        final String responseBody = response.body();
+        return (responseBody == null || responseBody.isBlank()) ? mapper.createObjectNode() : mapper.readTree(responseBody);
+    }
+
+    /**
+     * POSTs a {@code multipart/form-data} body: plain string fields plus one file part. Only
+     * {@link #uploadFlowDefinition} needs this - every other write in this class is a plain JSON
+     * body, which {@link #send} already handles; {@code java.net.http.HttpClient} has no built-in
+     * multipart support, so this builds the body by hand.
+     */
+    private JsonNode sendMultipart(final String path, final Map<String, String> fields, final String fileFieldName,
+                                    final String fileName, final byte[] fileBytes) throws IOException, InterruptedException {
+        final String boundary = "NiFiMcpGatewayBoundary" + java.util.UUID.randomUUID();
+        final String crlf = "\r\n";
+        final java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream();
+        for (final Map.Entry<String, String> e : fields.entrySet()) {
+            body.write(("--" + boundary + crlf).getBytes(StandardCharsets.UTF_8));
+            body.write(("Content-Disposition: form-data; name=\"" + e.getKey() + "\"" + crlf + crlf).getBytes(StandardCharsets.UTF_8));
+            body.write((e.getValue() == null ? "" : e.getValue()).getBytes(StandardCharsets.UTF_8));
+            body.write(crlf.getBytes(StandardCharsets.UTF_8));
+        }
+        body.write(("--" + boundary + crlf).getBytes(StandardCharsets.UTF_8));
+        body.write(("Content-Disposition: form-data; name=\"" + fileFieldName + "\"; filename=\"" + fileName + "\"" + crlf)
+                .getBytes(StandardCharsets.UTF_8));
+        body.write(("Content-Type: application/json" + crlf + crlf).getBytes(StandardCharsets.UTF_8));
+        body.write(fileBytes);
+        body.write(crlf.getBytes(StandardCharsets.UTF_8));
+        body.write(("--" + boundary + "--" + crlf).getBytes(StandardCharsets.UTF_8));
+
+        final HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/" + path))
+                .timeout(Duration.ofSeconds(30))
+                .header("Accept", "application/json")
+                .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray()))
+                .build();
+        final HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() / 100 != 2) {
+            throw new NiFiApiException("POST " + path + " failed: HTTP " + response.statusCode() + " - " + response.body(), response.statusCode());
         }
         final String responseBody = response.body();
         return (responseBody == null || responseBody.isBlank()) ? mapper.createObjectNode() : mapper.readTree(responseBody);
