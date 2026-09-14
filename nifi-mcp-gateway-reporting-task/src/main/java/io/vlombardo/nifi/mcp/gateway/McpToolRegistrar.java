@@ -13,9 +13,11 @@ import io.vlombardo.nifi.mcp.gateway.flowguide.FlowBuilderGuide;
 import io.vlombardo.nifi.mcp.gateway.flowguide.NiFiBestPractices;
 
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Registers NiFi inspection and management tools on an already-built {@link McpSyncServer}.
@@ -48,19 +50,52 @@ public final class McpToolRegistrar {
      */
     public static void registerTools(final McpSyncServer server, final NiFiApiClient client,
                                       final McpJsonMapper mcpJsonMapper, final ObjectMapper jacksonMapper,
-                                      final boolean enableWriteOperations) {
-        registerAlwaysAvailableTools(server, client, mcpJsonMapper, jacksonMapper);
+                                      final boolean enableWriteOperations, final PhaseGate phaseGate) {
+        registerAlwaysAvailableTools(server, client, mcpJsonMapper, jacksonMapper, phaseGate);
         if (enableWriteOperations) {
-            registerWriteTools(server, client, mcpJsonMapper, jacksonMapper);
+            registerWriteTools(server, client, mcpJsonMapper, jacksonMapper, phaseGate);
         }
     }
+
+    // Single-phase allow-sets, reused across the write tool registrations below.
+    private static final Set<NiFiPhase> PHASE_BUILD = EnumSet.of(NiFiPhase.BUILD);
+    private static final Set<NiFiPhase> PHASE_MODIFY = EnumSet.of(NiFiPhase.MODIFY);
+    private static final Set<NiFiPhase> PHASE_OPERATE = EnumSet.of(NiFiPhase.OPERATE);
 
     // =========================================================================================
     // Always-available tools (read-only, plus guidance tools that never touch the flow)
     // =========================================================================================
 
     private static void registerAlwaysAvailableTools(final McpSyncServer server, final NiFiApiClient client,
-                                                       final McpJsonMapper mcpJsonMapper, final ObjectMapper jacksonMapper) {
+                                                       final McpJsonMapper mcpJsonMapper, final ObjectMapper jacksonMapper,
+                                                       final PhaseGate phaseGate) {
+        server.addTool(tool(mcpJsonMapper,
+                "set_nifi_phase",
+                "Get or set this gateway's current operational phase, which restricts which WRITE tools are "
+                        + "callable right now (read-only tools are always available regardless of phase). REVIEW "
+                        + "allows none of the write tools; BUILD allows create_* tools; MODIFY allows "
+                        + "update_*/delete_* tools; OPERATE allows start_*/stop_*/enable_*/disable_* and other "
+                        + "runtime-action tools; ALL (default) allows every write tool. Call with no 'phase' "
+                        + "argument to read the current phase without changing it. The phase is shared by every "
+                        + "client connected to this gateway and persists until changed again or the reporting "
+                        + "task restarts.",
+                schema(opt("phase", "string")),
+                (exchange, request) -> {
+                    final String requested = stringArg(request, "phase");
+                    final NiFiPhase previous = phaseGate.get();
+                    NiFiPhase current = previous;
+                    if (requested != null && !requested.isBlank()) {
+                        current = NiFiPhase.parse(requested);
+                        phaseGate.set(current);
+                    }
+                    final Map<String, Object> result = new LinkedHashMap<>();
+                    result.put("previous_phase", previous.name());
+                    result.put("current_phase", current.name());
+                    result.put("allowed_values", List.of("REVIEW", "BUILD", "MODIFY", "OPERATE", "ALL"));
+                    return jsonResult(jacksonMapper, result);
+                }
+        ));
+
         server.addTool(tool(mcpJsonMapper,
                 "get_nifi_version",
                 "Get NiFi version and build information. Works with both NiFi 1.x and 2.x.",
@@ -366,11 +401,13 @@ public final class McpToolRegistrar {
     // =========================================================================================
 
     private static void registerWriteTools(final McpSyncServer server, final NiFiApiClient client,
-                                            final McpJsonMapper mcpJsonMapper, final ObjectMapper jacksonMapper) {
+                                            final McpJsonMapper mcpJsonMapper, final ObjectMapper jacksonMapper,
+                                            final PhaseGate phaseGate) {
         server.addTool(tool(mcpJsonMapper,
                 "start_processor",
                 "Start a processor. **WRITE OPERATION**.",
                 schema(req("processor_id", "string"), req("version", "integer")),
+                phaseGate, PHASE_OPERATE,
                 (exchange, request) -> jsonResult(jacksonMapper, client.startProcessor(stringArg(request, "processor_id"), longArg(request, "version")))
         ));
 
@@ -378,6 +415,7 @@ public final class McpToolRegistrar {
                 "stop_processor",
                 "Stop a processor. **WRITE OPERATION**.",
                 schema(req("processor_id", "string"), req("version", "integer")),
+                phaseGate, PHASE_OPERATE,
                 (exchange, request) -> jsonResult(jacksonMapper, client.stopProcessor(stringArg(request, "processor_id"), longArg(request, "version")))
         ));
 
@@ -386,6 +424,7 @@ public final class McpToolRegistrar {
                 "Create a new processor in a process group. **WRITE OPERATION**.",
                 schema(req("process_group_id", "string"), req("processor_type", "string"), req("name", "string"),
                         opt("position_x", "number"), opt("position_y", "number")),
+                phaseGate, PHASE_BUILD,
                 (exchange, request) -> jsonResult(jacksonMapper, client.createProcessor(
                         stringArg(request, "process_group_id"), stringArg(request, "processor_type"), stringArg(request, "name"),
                         doubleArg(request, "position_x", 0.0), doubleArg(request, "position_y", 0.0)))
@@ -395,6 +434,7 @@ public final class McpToolRegistrar {
                 "update_processor_config",
                 "Update processor configuration (properties, scheduling strategy, etc.). **WRITE OPERATION**.",
                 schema(req("processor_id", "string"), req("version", "integer"), req("config", "object")),
+                phaseGate, PHASE_MODIFY,
                 (exchange, request) -> jsonResult(jacksonMapper, client.updateProcessor(
                         stringArg(request, "processor_id"), longArg(request, "version"), mapArg(request, "config")))
         ));
@@ -404,6 +444,7 @@ public final class McpToolRegistrar {
                 "Delete a processor. **WRITE OPERATION**. If the processor is running, it is stopped automatically "
                         + "first (best-effort, with a short wait) - no need to call stop_processor yourself beforehand.",
                 schema(req("processor_id", "string"), req("version", "integer")),
+                phaseGate, PHASE_MODIFY,
                 (exchange, request) -> jsonResult(jacksonMapper, client.deleteProcessorSafely(stringArg(request, "processor_id"), longArg(request, "version")))
         ));
 
@@ -414,6 +455,7 @@ public final class McpToolRegistrar {
                         + "source_type/destination_type: PROCESSOR, INPUT_PORT, OUTPUT_PORT, or FUNNEL.",
                 schema(req("process_group_id", "string"), req("source_id", "string"), req("source_type", "string"),
                         req("destination_id", "string"), req("destination_type", "string"), req("relationships", "string")),
+                phaseGate, PHASE_BUILD,
                 (exchange, request) -> jsonResult(jacksonMapper, client.createConnection(
                         stringArg(request, "process_group_id"), stringArg(request, "source_id"), stringArg(request, "source_type"),
                         stringArg(request, "destination_id"), stringArg(request, "destination_type"),
@@ -426,6 +468,7 @@ public final class McpToolRegistrar {
                         + "first (best-effort, with a short wait; permanently deletes them) - no need to call "
                         + "empty_connection_queue() yourself beforehand.",
                 schema(req("connection_id", "string"), req("version", "integer")),
+                phaseGate, PHASE_MODIFY,
                 (exchange, request) -> jsonResult(jacksonMapper, client.deleteConnectionSafely(stringArg(request, "connection_id"), longArg(request, "version")))
         ));
 
@@ -433,6 +476,7 @@ public final class McpToolRegistrar {
                 "empty_connection_queue",
                 "Drop all flowfiles from a connection's queue. **WRITE OPERATION**. WARNING: permanently deletes flowfiles.",
                 schema(req("connection_id", "string")),
+                phaseGate, PHASE_OPERATE,
                 (exchange, request) -> jsonResult(jacksonMapper, client.emptyConnectionQueue(stringArg(request, "connection_id")))
         ));
 
@@ -440,6 +484,7 @@ public final class McpToolRegistrar {
                 "enable_controller_service",
                 "Enable a controller service. **WRITE OPERATION**.",
                 schema(req("service_id", "string"), req("version", "integer")),
+                phaseGate, PHASE_OPERATE,
                 (exchange, request) -> jsonResult(jacksonMapper, client.enableControllerService(stringArg(request, "service_id"), longArg(request, "version")))
         ));
 
@@ -447,6 +492,7 @@ public final class McpToolRegistrar {
                 "disable_controller_service",
                 "Disable a controller service. **WRITE OPERATION**.",
                 schema(req("service_id", "string"), req("version", "integer")),
+                phaseGate, PHASE_OPERATE,
                 (exchange, request) -> jsonResult(jacksonMapper, client.disableControllerService(stringArg(request, "service_id"), longArg(request, "version")))
         ));
 
@@ -457,6 +503,7 @@ public final class McpToolRegistrar {
                         + "org.apache.nifi.json.JsonTreeReader, org.apache.nifi.csv.CSVReader, org.apache.nifi.csv.CSVRecordSetWriter, "
                         + "org.apache.nifi.avro.AvroReader, org.apache.nifi.avro.AvroRecordSetWriter.",
                 schema(req("process_group_id", "string"), req("service_type", "string"), req("name", "string")),
+                phaseGate, PHASE_BUILD,
                 (exchange, request) -> jsonResult(jacksonMapper, client.createControllerService(
                         stringArg(request, "process_group_id"), stringArg(request, "service_type"), stringArg(request, "name")))
         ));
@@ -465,6 +512,7 @@ public final class McpToolRegistrar {
                 "update_controller_service_properties",
                 "Update controller service properties. **WRITE OPERATION**. Service must be DISABLED to update.",
                 schema(req("service_id", "string"), req("version", "integer"), req("properties", "object")),
+                phaseGate, PHASE_MODIFY,
                 (exchange, request) -> jsonResult(jacksonMapper, client.updateControllerServiceProperties(
                         stringArg(request, "service_id"), longArg(request, "version"), mapArg(request, "properties")))
         ));
@@ -475,6 +523,7 @@ public final class McpToolRegistrar {
                         + "service is enabled, it is disabled automatically first (best-effort, with a short wait) - "
                         + "no need to call disable_controller_service() yourself beforehand.",
                 schema(req("service_id", "string"), req("version", "integer")),
+                phaseGate, PHASE_MODIFY,
                 (exchange, request) -> jsonResult(jacksonMapper, client.deleteControllerServiceSafely(stringArg(request, "service_id"), longArg(request, "version")))
         ));
 
@@ -483,6 +532,7 @@ public final class McpToolRegistrar {
                 "RECOMMENDED way to start building a flow. **WRITE OPERATION**. Automatically creates a process group "
                         + "for organization (best practice) instead of building directly on root canvas, and returns its ID.",
                 schema(req("flow_name", "string"), opt("parent_pg_id", "string")),
+                phaseGate, PHASE_BUILD,
                 (exchange, request) -> {
                     final String flowName = stringArg(request, "flow_name");
                     String parentPgId = stringArg(request, "parent_pg_id");
@@ -508,6 +558,7 @@ public final class McpToolRegistrar {
                 "Create a process group (folder) for organizing flows. **WRITE OPERATION**. "
                         + "Consider start_new_flow() instead - it follows best practices automatically.",
                 schema(req("parent_id", "string"), req("name", "string"), opt("position_x", "number"), opt("position_y", "number")),
+                phaseGate, PHASE_BUILD,
                 (exchange, request) -> jsonResult(jacksonMapper, client.createProcessGroup(
                         stringArg(request, "parent_id"), stringArg(request, "name"),
                         doubleArg(request, "position_x", 0.0), doubleArg(request, "position_y", 0.0)))
@@ -517,6 +568,7 @@ public final class McpToolRegistrar {
                 "update_process_group_name",
                 "Rename a process group. **WRITE OPERATION**.",
                 schema(req("pg_id", "string"), req("version", "integer"), req("name", "string")),
+                phaseGate, PHASE_MODIFY,
                 (exchange, request) -> jsonResult(jacksonMapper, client.updateProcessGroup(
                         stringArg(request, "pg_id"), longArg(request, "version"), stringArg(request, "name")))
         ));
@@ -525,6 +577,7 @@ public final class McpToolRegistrar {
                 "delete_process_group",
                 "Delete a process group. **WRITE OPERATION**. Must be empty (no processors, connections, or child groups) and stopped.",
                 schema(req("pg_id", "string"), req("version", "integer")),
+                phaseGate, PHASE_MODIFY,
                 (exchange, request) -> jsonResult(jacksonMapper, client.deleteProcessGroup(stringArg(request, "pg_id"), longArg(request, "version")))
         ));
 
@@ -532,6 +585,7 @@ public final class McpToolRegistrar {
                 "create_input_port",
                 "Create an input port for inter-process-group communication. **WRITE OPERATION**.",
                 schema(req("pg_id", "string"), req("name", "string"), opt("position_x", "number"), opt("position_y", "number")),
+                phaseGate, PHASE_BUILD,
                 (exchange, request) -> jsonResult(jacksonMapper, client.createInputPort(
                         stringArg(request, "pg_id"), stringArg(request, "name"),
                         doubleArg(request, "position_x", 0.0), doubleArg(request, "position_y", 0.0)))
@@ -541,6 +595,7 @@ public final class McpToolRegistrar {
                 "create_output_port",
                 "Create an output port for inter-process-group communication. **WRITE OPERATION**.",
                 schema(req("pg_id", "string"), req("name", "string"), opt("position_x", "number"), opt("position_y", "number")),
+                phaseGate, PHASE_BUILD,
                 (exchange, request) -> jsonResult(jacksonMapper, client.createOutputPort(
                         stringArg(request, "pg_id"), stringArg(request, "name"),
                         doubleArg(request, "position_x", 0.0), doubleArg(request, "position_y", 0.0)))
@@ -550,6 +605,7 @@ public final class McpToolRegistrar {
                 "update_input_port",
                 "Rename an input port. **WRITE OPERATION**.",
                 schema(req("port_id", "string"), req("version", "integer"), req("name", "string")),
+                phaseGate, PHASE_MODIFY,
                 (exchange, request) -> jsonResult(jacksonMapper, client.updateInputPort(
                         stringArg(request, "port_id"), longArg(request, "version"), stringArg(request, "name")))
         ));
@@ -558,6 +614,7 @@ public final class McpToolRegistrar {
                 "update_output_port",
                 "Rename an output port. **WRITE OPERATION**.",
                 schema(req("port_id", "string"), req("version", "integer"), req("name", "string")),
+                phaseGate, PHASE_MODIFY,
                 (exchange, request) -> jsonResult(jacksonMapper, client.updateOutputPort(
                         stringArg(request, "port_id"), longArg(request, "version"), stringArg(request, "name")))
         ));
@@ -566,6 +623,7 @@ public final class McpToolRegistrar {
                 "delete_input_port",
                 "Delete an input port. **WRITE OPERATION**.",
                 schema(req("port_id", "string"), req("version", "integer")),
+                phaseGate, PHASE_MODIFY,
                 (exchange, request) -> jsonResult(jacksonMapper, client.deleteInputPort(stringArg(request, "port_id"), longArg(request, "version")))
         ));
 
@@ -573,6 +631,7 @@ public final class McpToolRegistrar {
                 "delete_output_port",
                 "Delete an output port. **WRITE OPERATION**.",
                 schema(req("port_id", "string"), req("version", "integer")),
+                phaseGate, PHASE_MODIFY,
                 (exchange, request) -> jsonResult(jacksonMapper, client.deleteOutputPort(stringArg(request, "port_id"), longArg(request, "version")))
         ));
 
@@ -588,6 +647,7 @@ public final class McpToolRegistrar {
                 "Create a parameter context for environment-specific configuration. **WRITE OPERATION**. "
                         + "parameters is a JSON array string, e.g. '[{\"name\":\"db.host\",\"value\":\"localhost\",\"sensitive\":false}]'.",
                 schema(req("name", "string"), opt("description", "string"), opt("parameters", "string")),
+                phaseGate, PHASE_BUILD,
                 (exchange, request) -> {
                     final String description = stringArg(request, "description");
                     final List<Map<String, Object>> parameters = jsonListArg(jacksonMapper, request, "parameters");
@@ -600,6 +660,7 @@ public final class McpToolRegistrar {
                 "update_parameter_context",
                 "Update a parameter context. **WRITE OPERATION**. parameters, if given, is a JSON array string as in create_parameter_context.",
                 schema(req("context_id", "string"), req("version", "integer"), opt("name", "string"), opt("parameters", "string")),
+                phaseGate, PHASE_MODIFY,
                 (exchange, request) -> jsonResult(jacksonMapper, client.updateParameterContext(
                         stringArg(request, "context_id"), longArg(request, "version"), stringArg(request, "name"),
                         jsonListArg(jacksonMapper, request, "parameters")))
@@ -609,6 +670,7 @@ public final class McpToolRegistrar {
                 "delete_parameter_context",
                 "Delete a parameter context. **WRITE OPERATION**. Must not be referenced by any process groups.",
                 schema(req("context_id", "string"), req("version", "integer")),
+                phaseGate, PHASE_MODIFY,
                 (exchange, request) -> jsonResult(jacksonMapper, client.deleteParameterContext(stringArg(request, "context_id"), longArg(request, "version")))
         ));
 
@@ -616,6 +678,7 @@ public final class McpToolRegistrar {
                 "start_input_port",
                 "Start an input port to enable data flow. **WRITE OPERATION**. Ports are created STOPPED by default.",
                 schema(req("port_id", "string"), req("version", "integer")),
+                phaseGate, PHASE_OPERATE,
                 (exchange, request) -> jsonResult(jacksonMapper, client.startInputPort(stringArg(request, "port_id"), longArg(request, "version")))
         ));
 
@@ -623,6 +686,7 @@ public final class McpToolRegistrar {
                 "stop_input_port",
                 "Stop an input port to disable data flow. **WRITE OPERATION**.",
                 schema(req("port_id", "string"), req("version", "integer")),
+                phaseGate, PHASE_OPERATE,
                 (exchange, request) -> jsonResult(jacksonMapper, client.stopInputPort(stringArg(request, "port_id"), longArg(request, "version")))
         ));
 
@@ -630,6 +694,7 @@ public final class McpToolRegistrar {
                 "start_output_port",
                 "Start an output port to enable data flow. **WRITE OPERATION**. Ports are created STOPPED by default.",
                 schema(req("port_id", "string"), req("version", "integer")),
+                phaseGate, PHASE_OPERATE,
                 (exchange, request) -> jsonResult(jacksonMapper, client.startOutputPort(stringArg(request, "port_id"), longArg(request, "version")))
         ));
 
@@ -637,6 +702,7 @@ public final class McpToolRegistrar {
                 "stop_output_port",
                 "Stop an output port to disable data flow. **WRITE OPERATION**.",
                 schema(req("port_id", "string"), req("version", "integer")),
+                phaseGate, PHASE_OPERATE,
                 (exchange, request) -> jsonResult(jacksonMapper, client.stopOutputPort(stringArg(request, "port_id"), longArg(request, "version")))
         ));
 
@@ -644,6 +710,7 @@ public final class McpToolRegistrar {
                 "apply_parameter_context_to_process_group",
                 "Apply a parameter context to a process group, enabling #{param} syntax in that group's processors. **WRITE OPERATION**.",
                 schema(req("pg_id", "string"), req("pg_version", "integer"), req("context_id", "string")),
+                phaseGate, PHASE_MODIFY,
                 (exchange, request) -> jsonResult(jacksonMapper, client.applyParameterContextToProcessGroup(
                         stringArg(request, "pg_id"), longArg(request, "pg_version"), stringArg(request, "context_id")))
         ));
@@ -652,6 +719,7 @@ public final class McpToolRegistrar {
                 "start_all_processors_in_group",
                 "Start ALL processors in a process group at once (bulk operation, much faster than individually). **WRITE OPERATION**.",
                 schema(req("pg_id", "string")),
+                phaseGate, PHASE_OPERATE,
                 (exchange, request) -> jsonResult(jacksonMapper, client.startAllProcessorsInGroup(stringArg(request, "pg_id")))
         ));
 
@@ -659,6 +727,7 @@ public final class McpToolRegistrar {
                 "stop_all_processors_in_group",
                 "Stop ALL processors in a process group at once (bulk operation, much faster than individually). **WRITE OPERATION**.",
                 schema(req("pg_id", "string")),
+                phaseGate, PHASE_OPERATE,
                 (exchange, request) -> jsonResult(jacksonMapper, client.stopAllProcessorsInGroup(stringArg(request, "pg_id")))
         ));
 
@@ -666,6 +735,7 @@ public final class McpToolRegistrar {
                 "enable_all_controller_services_in_group",
                 "Enable ALL controller services in a process group at once (bulk operation). **WRITE OPERATION**.",
                 schema(req("pg_id", "string")),
+                phaseGate, PHASE_OPERATE,
                 (exchange, request) -> jsonResult(jacksonMapper, client.enableAllControllerServicesInGroup(stringArg(request, "pg_id")))
         ));
 
@@ -674,6 +744,7 @@ public final class McpToolRegistrar {
                 "Forcefully terminate a stuck processor's threads. **WRITE OPERATION**. Last resort when normal stop doesn't work: "
                         + "tries a normal stop first, only terminates threads if that fails.",
                 schema(req("processor_id", "string"), req("version", "integer")),
+                phaseGate, PHASE_OPERATE,
                 (exchange, request) -> jsonResult(jacksonMapper, client.terminateProcessor(stringArg(request, "processor_id"), longArg(request, "version")))
         ));
 
@@ -684,6 +755,7 @@ public final class McpToolRegistrar {
                         + "event's source connection still exists - call get_provenance_event_details() first and check "
                         + "the \"replayAvailable\" field.",
                 schema(req("event_id", "string")),
+                phaseGate, PHASE_OPERATE,
                 (exchange, request) -> jsonResult(jacksonMapper, client.replayFlowfileFromProvenance(stringArg(request, "event_id")))
         ));
 
@@ -691,6 +763,7 @@ public final class McpToolRegistrar {
                 "reset_counter",
                 "Reset a single NiFi counter's value to 0. **WRITE OPERATION**.",
                 schema(req("counter_id", "string")),
+                phaseGate, PHASE_OPERATE,
                 (exchange, request) -> jsonResult(jacksonMapper, client.resetCounter(stringArg(request, "counter_id")))
         ));
     }
@@ -702,6 +775,29 @@ public final class McpToolRegistrar {
     /** Local functional interface: keeps the exact "exchange" type of the SDK out of our signature. */
     private interface Handler {
         CallToolResult handle(Object exchange, CallToolRequest request) throws Exception;
+    }
+
+    /**
+     * Phase-gated variant: wraps {@code handler} with a check that the gateway's current
+     * {@link NiFiPhase} (from {@code phaseGate}) is in {@code allowedPhases} (ALL always passes),
+     * returning an MCP tool error instead of calling through when it isn't.
+     */
+    private static SyncToolSpecification tool(final McpJsonMapper mcpJsonMapper, final String name,
+                                                final String description, final String jsonSchema,
+                                                final PhaseGate phaseGate, final Set<NiFiPhase> allowedPhases,
+                                                final Handler handler) {
+        return tool(mcpJsonMapper, name, description, jsonSchema, (exchange, request) -> {
+            final NiFiPhase current = phaseGate.get();
+            if (current != NiFiPhase.ALL && !allowedPhases.contains(current)) {
+                return CallToolResult.builder()
+                        .addTextContent("Phase is set to '" + current + "'. Tool '" + name + "' is only allowed in "
+                                + "phase(s): " + allowedPhases + ". Call set_nifi_phase to change it, or with no "
+                                + "argument to check the current phase.")
+                        .isError(true)
+                        .build();
+            }
+            return handler.handle(exchange, request);
+        });
     }
 
     private static SyncToolSpecification tool(final McpJsonMapper mcpJsonMapper, final String name,

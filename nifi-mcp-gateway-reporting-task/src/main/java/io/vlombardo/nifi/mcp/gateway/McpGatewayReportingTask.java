@@ -105,8 +105,26 @@ public class McpGatewayReportingTask extends AbstractReportingTask {
             .allowableValues("true", "false")
             .build();
 
+    public static final PropertyDescriptor INITIAL_NIFI_PHASE = new PropertyDescriptor.Builder()
+            .name("initial-nifi-phase")
+            .displayName("Initial NiFi Phase")
+            .description("Starting value of the operational phase gate (see the set_nifi_phase tool), which "
+                    + "restricts which WRITE tools are callable at any given moment - read-only tools are never "
+                    + "affected. REVIEW allows no write tools; BUILD allows create_* tools; MODIFY allows "
+                    + "update_*/delete_* tools; OPERATE allows start_*/stop_*/enable_*/disable_* and other "
+                    + "runtime-action tools; ALL (default) allows every write tool, matching this gateway's "
+                    + "behavior before the phase system existed. Only matters when Enable Write Operations is "
+                    + "true. An MCP client can change this at runtime via set_nifi_phase without restarting this "
+                    + "task - this property only sets where each (re)start begins. The phase is shared by every "
+                    + "client connected to this gateway, not per-session.")
+            .required(true)
+            .defaultValue("All")
+            .allowableValues("Review", "Build", "Modify", "Operate", "All")
+            .build();
+
     private static final List<PropertyDescriptor> PROPERTY_DESCRIPTORS =
-            List.of(NIFI_API_BASE_URL, SSL_CONTEXT_SERVICE, MCP_BIND_ADDRESS, MCP_HTTP_PORT, ENABLE_WRITE_OPERATIONS);
+            List.of(NIFI_API_BASE_URL, SSL_CONTEXT_SERVICE, MCP_BIND_ADDRESS, MCP_HTTP_PORT, ENABLE_WRITE_OPERATIONS,
+                    INITIAL_NIFI_PHASE);
 
     private volatile Server jettyServer;
     private volatile McpSyncServer mcpServer;
@@ -152,7 +170,9 @@ public class McpGatewayReportingTask extends AbstractReportingTask {
                 .build();
 
         final boolean enableWriteOperations = context.getProperty(ENABLE_WRITE_OPERATIONS).asBoolean();
-        McpToolRegistrar.registerTools(mcpServer, apiClient, mcpJsonMapper, jacksonMapper, enableWriteOperations);
+        final NiFiPhase initialPhase = NiFiPhase.parse(context.getProperty(INITIAL_NIFI_PHASE).getValue());
+        final PhaseGate phaseGate = new PhaseGate(initialPhase);
+        McpToolRegistrar.registerTools(mcpServer, apiClient, mcpJsonMapper, jacksonMapper, enableWriteOperations, phaseGate);
 
         // HttpServletStreamableServerTransportProvider extends HttpServlet directly, so it can
         // be registered like any other servlet.
@@ -168,8 +188,8 @@ public class McpGatewayReportingTask extends AbstractReportingTask {
         jettyServer.setHandler(handler);
         jettyServer.start();
 
-        getLogger().info("NiFi MCP Gateway listening on {}:{}/mcp, proxying to {} (write operations {})",
-                new Object[]{bindAddress, port, apiBaseUrl, enableWriteOperations ? "ENABLED" : "disabled"});
+        getLogger().info("NiFi MCP Gateway listening on {}:{}/mcp, proxying to {} (write operations {}, initial phase {})",
+                new Object[]{bindAddress, port, apiBaseUrl, enableWriteOperations ? "ENABLED" : "disabled", initialPhase});
     }
 
     @OnStopped

@@ -33,6 +33,16 @@ public final class McpInstructions {
                 fetch it with get_processor_details/get_connection_details/get_controller_service_details \
                 if you did not just create or list it in this same turn. A stale version fails the write.
 
+                PHASES
+                - Write tools are gated by the gateway's current phase (see set_nifi_phase): REVIEW allows none \
+                of them, BUILD allows create_* tools, MODIFY allows update_*/delete_* tools, OPERATE allows \
+                start_*/stop_*/enable_*/disable_* and other runtime-action tools, ALL (the default) allows every \
+                write tool. If a write tool call fails with a phase error, call set_nifi_phase with the phase the \
+                error names, or with no argument first if you are unsure what phase is currently active.
+                - When the user's request has a clear shape (e.g. "just look around", "build X", "clean up Y", \
+                "start/stop Z"), consider calling set_nifi_phase up front to match it - it narrows what a mistaken \
+                tool call could do, and costs nothing if the phase is already ALL or already correct.
+
                 DELETE OPERATIONS
                 - delete_processor, delete_connection and delete_controller_service handle their most \
                 common blocker automatically: a running processor is stopped first, a connection's \
