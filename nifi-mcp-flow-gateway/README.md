@@ -63,6 +63,45 @@ For anything less trivial than echo, put real processors between the two - trans
 arguments JSON, call out to something, build a response JSON - as long as whatever reaches
 `McpToolResponse` still carries the original `mcp.correlation.id` attribute untouched.
 
+## Defining an output schema (structured responses)
+
+By default a tool's response is unstructured text: whatever JSON string ends up in the FlowFile
+content that reaches `McpToolResponse`, sent back as one text content block. MCP also lets a tool
+declare an **output schema**, so the client (or the model driving it) knows the shape of a
+successful result upfront, and can receive it as MCP `structuredContent` instead of only text.
+
+Two properties, one on each processor, work together:
+
+- **`McpToolRequest`'s "Output Schema (JSON Schema)"** - optional. A raw JSON Schema object
+  describing a *successful* response, e.g.
+  ```json
+  {"type":"object","properties":{"echoed":{"type":"string"}},"required":["echoed"]}
+  ```
+  Leave it unset for tools that don't need this - the tool still works, `tools/list` just won't
+  advertise a shape for the result. Setting it registers the schema on the tool via
+  `Tool.outputSchema(...)`; it does **not** by itself change how responses are sent.
+- **`McpToolResponse`'s "Structured Content"** - a boolean, `false` by default. This is what
+  actually changes the wire format: when `true`, the FlowFile's content is sent back as MCP's
+  `structuredContent` (in addition to the same JSON serialized as text, for older clients that
+  only read unstructured content) instead of as text-only.
+
+Nothing here checks that the two agree - `McpToolResponse` will happily send `structuredContent`
+that doesn't validate against the schema `McpToolRequest` advertised, because validating that
+would mean giving `McpToolResponse` a copy of the schema (or a lookup back into the controller
+service to fetch it), which isn't done. In practice: set the Output Schema to describe what the
+flow between the two processors actually produces, turn on Structured Content on
+`McpToolResponse`, and keep both in sync by hand when either changes.
+
+For the echo example above, that's:
+
+1. On `McpToolRequest`, set **Output Schema (JSON Schema)** to
+   `{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}` (matching the
+   Input Schema, since echo returns exactly what it received).
+2. On `McpToolResponse`, set **Structured Content** to `true`.
+3. Restart both processors (`onScheduled` re-registers the tool with its new schema) and call
+   `echo` again - the `tools/call` result now carries the response under `structuredContent` too,
+   not just as a text block.
+
 ## Manual end-to-end smoke test
 
 With the flow above running (bind `127.0.0.1:8979`, `/mcp` endpoint):

@@ -25,9 +25,11 @@ class McpToolResponseTest {
         String lastCorrelationId;
         String lastResponseJson;
         boolean lastIsError;
+        boolean lastStructuredContent;
 
         @Override
-        public void registerTool(final String toolName, final String description, final String inputSchemaJson) {
+        public void registerTool(final String toolName, final String description, final String inputSchemaJson,
+                                  final String outputSchemaJson) {
             throw new UnsupportedOperationException("not exercised by McpToolResponse");
         }
 
@@ -42,11 +44,13 @@ class McpToolResponseTest {
         }
 
         @Override
-        public void completeInvocation(final String correlationId, final String responseJson, final boolean isError) {
+        public void completeInvocation(final String correlationId, final String responseJson, final boolean isError,
+                                        final boolean structuredContent) {
             completeCalls.incrementAndGet();
             lastCorrelationId = correlationId;
             lastResponseJson = responseJson;
             lastIsError = isError;
+            lastStructuredContent = structuredContent;
         }
     }
 
@@ -73,9 +77,20 @@ class McpToolResponseTest {
         assertEquals("corr-1", fakeService.lastCorrelationId);
         assertEquals("{\"result\":\"hi\"}", fakeService.lastResponseJson);
         assertFalse(fakeService.lastIsError);
+        assertFalse(fakeService.lastStructuredContent);
 
         final List<MockFlowFile> flowFiles = runner.getFlowFilesForRelationship(McpToolResponse.SUCCESS);
         assertEquals(1, flowFiles.size());
+    }
+
+    @Test
+    void structuredContentPropertyIsForwardedToCompleteInvocation() {
+        runner.setProperty(McpToolResponse.STRUCTURED_CONTENT, "true");
+        runner.enqueue("{\"result\":\"hi\"}", Map.of(McpAttributes.CORRELATION_ID, "corr-3"));
+
+        runner.run();
+
+        assertTrue(fakeService.lastStructuredContent);
     }
 
     @Test

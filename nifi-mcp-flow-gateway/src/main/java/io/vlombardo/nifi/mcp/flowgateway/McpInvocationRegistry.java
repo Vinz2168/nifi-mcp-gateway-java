@@ -31,7 +31,7 @@ final class McpInvocationRegistry {
     private final Map<String, CompletableFuture<InvocationResult>> pendingResults = new ConcurrentHashMap<>();
 
     /** Result of one invocation, handed back from complete() to whichever call is blocked in awaitResult(). */
-    record InvocationResult(String responseJson, boolean isError) {
+    record InvocationResult(String responseJson, boolean isError, boolean structuredContent) {
     }
 
     /** Pairing returned by enqueue(): the correlation id awaitResult() needs, plus its future. */
@@ -52,7 +52,7 @@ final class McpInvocationRegistry {
         }
         McpToolInvocation leftover;
         while ((leftover = queue.poll()) != null) {
-            complete(leftover.correlationId(), "{\"error\":\"Tool deregistered before it was handled\"}", true);
+            complete(leftover.correlationId(), "{\"error\":\"Tool deregistered before it was handled\"}", true, false);
         }
     }
 
@@ -104,10 +104,10 @@ final class McpInvocationRegistry {
      * Completes a pending invocation. Unknown/already-resolved correlation ids are a normal race
      * (the MCP caller may already have timed out) and must not throw.
      */
-    void complete(final String correlationId, final String responseJson, final boolean isError) {
+    void complete(final String correlationId, final String responseJson, final boolean isError, final boolean structuredContent) {
         final CompletableFuture<InvocationResult> future = pendingResults.get(correlationId);
         if (future != null) {
-            future.complete(new InvocationResult(responseJson, isError));
+            future.complete(new InvocationResult(responseJson, isError, structuredContent));
         }
     }
 }

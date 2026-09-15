@@ -59,7 +59,18 @@ class StandardMcpServerServiceTest {
     void registerToolFollowedByDeregisterToolLeavesNoPendingException() throws McpToolRegistrationException {
         runner.enableControllerService(service);
 
-        service.registerTool("echo", "Echoes its input back", "{\"type\":\"object\"}");
+        service.registerTool("echo", "Echoes its input back", "{\"type\":\"object\"}", null);
         assertDoesNotThrow(() -> service.deregisterTool("echo"));
+    }
+
+    @Test
+    void registerToolWithAnOutputSchemaDoesNotThrow() throws McpToolRegistrationException {
+        runner.enableControllerService(service);
+
+        // Exercises Tool.Builder.outputSchema(McpJsonMapper, String) against the real mcp-core
+        // SDK, not just the fake used by McpToolRequestTest.
+        assertDoesNotThrow(() -> service.registerTool("echo", "Echoes its input back",
+                "{\"type\":\"object\"}", "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}"));
+        service.deregisterTool("echo");
     }
 }

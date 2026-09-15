@@ -151,18 +151,25 @@ public class StandardMcpServerService extends AbstractControllerService implemen
     }
 
     @Override
-    public void registerTool(final String toolName, final String description, final String inputSchemaJson)
-            throws McpToolRegistrationException {
+    public void registerTool(final String toolName, final String description, final String inputSchemaJson,
+                              final String outputSchemaJson) throws McpToolRegistrationException {
         try {
             registry.registerToolQueue(toolName);
         } catch (final IllegalStateException e) {
             throw new McpToolRegistrationException(e.getMessage());
         }
 
-        final Tool toolDef = Tool.builder(toolName)
+        // Tool.builder(String) is deprecated in mcp-core 2.0.1 in favor of the no-arg builder()
+        // plus .name(...) - unlike McpToolRegistrar in the (untouched) ReportingTask module, which
+        // still uses the deprecated form.
+        final Tool.Builder toolBuilder = Tool.builder()
+                .name(toolName)
                 .description(description)
-                .inputSchema(mcpJsonMapper, inputSchemaJson)
-                .build();
+                .inputSchema(mcpJsonMapper, inputSchemaJson);
+        if (outputSchemaJson != null && !outputSchemaJson.isBlank()) {
+            toolBuilder.outputSchema(mcpJsonMapper, outputSchemaJson);
+        }
+        final Tool toolDef = toolBuilder.build();
 
         final SyncToolSpecification spec = SyncToolSpecification.builder()
                 .tool(toolDef)
@@ -171,10 +178,16 @@ public class StandardMcpServerService extends AbstractControllerService implemen
                         final McpInvocationRegistry.Enqueued enqueued = registry.enqueue(toolName, request.arguments());
                         final McpInvocationRegistry.InvocationResult result =
                                 registry.awaitResult(enqueued.correlationId(), enqueued.future(), invocationTimeoutMillis);
-                        return CallToolResult.builder()
+                        final CallToolResult.Builder resultBuilder = CallToolResult.builder()
                                 .addTextContent(result.responseJson())
-                                .isError(result.isError())
-                                .build();
+                                .isError(result.isError());
+                        if (result.structuredContent()) {
+                            // Per the MCP spec, a tool with a declared output schema should still
+                            // carry the same result as plain text too, for clients that only read
+                            // unstructured content - addTextContent above already covers that.
+                            resultBuilder.structuredContent(mcpJsonMapper, result.responseJson());
+                        }
+                        return resultBuilder.build();
                     } catch (final TimeoutException e) {
                         return CallToolResult.builder()
                                 .addTextContent("Error: tool '" + toolName + "' did not respond within "
@@ -204,8 +217,9 @@ public class StandardMcpServerService extends AbstractControllerService implemen
     }
 
     @Override
-    public void completeInvocation(final String correlationId, final String responseJson, final boolean isError) {
-        registry.complete(correlationId, responseJson, isError);
+    public void completeInvocation(final String correlationId, final String responseJson, final boolean isError,
+                                    final boolean structuredContent) {
+        registry.complete(correlationId, responseJson, isError, structuredContent);
     }
 
     private static String describeError(final Throwable t) {

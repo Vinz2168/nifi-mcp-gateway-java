@@ -34,12 +34,19 @@ public interface McpServerService extends ControllerService {
      * rather than silently overwrite - two processors silently fighting over one tool name is a
      * flow design error, not a runtime condition to paper over.
      *
-     * @param toolName        unique MCP tool name, exactly as an MCP client will call it
-     * @param description     shown to the MCP client / model as the tool's description
-     * @param inputSchemaJson raw JSON Schema string for the tool's input
+     * @param toolName         unique MCP tool name, exactly as an MCP client will call it
+     * @param description      shown to the MCP client / model as the tool's description
+     * @param inputSchemaJson  raw JSON Schema string for the tool's input
+     * @param outputSchemaJson raw JSON Schema string describing the shape of a successful
+     *                         response, or {@code null}/blank to declare no output schema (the
+     *                         MCP client then only sees the response as unstructured text, same
+     *                         as if this parameter didn't exist). When present, the response JSON
+     *                         completed via {@link #completeInvocation} with {@code structuredContent}
+     *                         true should be a JSON object matching this schema.
      * @throws McpToolRegistrationException if {@code toolName} is already registered
      */
-    void registerTool(String toolName, String description, String inputSchemaJson) throws McpToolRegistrationException;
+    void registerTool(String toolName, String description, String inputSchemaJson, String outputSchemaJson)
+            throws McpToolRegistrationException;
 
     /**
      * Removes a tool so it no longer appears in {@code tools/list}. Called from
@@ -64,6 +71,12 @@ public interface McpServerService extends ControllerService {
      * already timed out, or never issued by this service) must not throw - by the time the flow
      * gets around to responding, the client side may already have given up; that is a normal race,
      * not a processor failure.
+     *
+     * @param structuredContent if true, {@code responseJson} is also sent back as the MCP result's
+     *                          {@code structuredContent} (in addition to the same JSON as plain
+     *                          text, for MCP clients that don't read structured content) - meant
+     *                          for tools registered with an output schema via {@link #registerTool},
+     *                          though nothing here enforces that the two actually match.
      */
-    void completeInvocation(String correlationId, String responseJson, boolean isError);
+    void completeInvocation(String correlationId, String responseJson, boolean isError, boolean structuredContent);
 }

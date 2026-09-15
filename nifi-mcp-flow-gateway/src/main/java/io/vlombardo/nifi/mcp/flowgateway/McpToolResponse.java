@@ -80,6 +80,19 @@ public class McpToolResponse extends AbstractProcessor {
             .addValidator(StandardValidators.NON_EMPTY_VALIDATOR)
             .build();
 
+    public static final PropertyDescriptor STRUCTURED_CONTENT = new PropertyDescriptor.Builder()
+            .name("structured-content")
+            .displayName("Structured Content")
+            .description("If true, the FlowFile's content is sent back as the MCP result's structuredContent "
+                    + "(in addition to the same JSON as plain text, for MCP clients that only read unstructured "
+                    + "content) - it must then be a JSON object, matching the shape declared in the matching "
+                    + "McpToolRequest's Output Schema property. If false (default), the response is sent as "
+                    + "plain text only, and there is no requirement for it to be a JSON object at all.")
+            .required(true)
+            .defaultValue("false")
+            .allowableValues("true", "false")
+            .build();
+
     public static final Relationship SUCCESS = new Relationship.Builder()
             .name("success")
             .description("A FlowFile is routed here once its MCP invocation has been completed.")
@@ -92,13 +105,14 @@ public class McpToolResponse extends AbstractProcessor {
             .build();
 
     private static final List<PropertyDescriptor> PROPERTY_DESCRIPTORS =
-            List.of(MCP_SERVER_SERVICE, CORRELATION_ID_ATTRIBUTE, IS_ERROR_ATTRIBUTE);
+            List.of(MCP_SERVER_SERVICE, CORRELATION_ID_ATTRIBUTE, IS_ERROR_ATTRIBUTE, STRUCTURED_CONTENT);
 
     private static final Set<Relationship> RELATIONSHIPS = Set.of(SUCCESS, FAILURE);
 
     private volatile McpServerService serverService;
     private volatile String correlationIdAttributeName;
     private volatile String isErrorAttributeName;
+    private volatile boolean structuredContent;
 
     @Override
     protected List<PropertyDescriptor> getSupportedPropertyDescriptors() {
@@ -115,6 +129,7 @@ public class McpToolResponse extends AbstractProcessor {
         serverService = context.getProperty(MCP_SERVER_SERVICE).asControllerService(McpServerService.class);
         correlationIdAttributeName = context.getProperty(CORRELATION_ID_ATTRIBUTE).getValue();
         isErrorAttributeName = context.getProperty(IS_ERROR_ATTRIBUTE).getValue();
+        structuredContent = context.getProperty(STRUCTURED_CONTENT).asBoolean();
     }
 
     @Override
@@ -140,13 +155,13 @@ public class McpToolResponse extends AbstractProcessor {
             // path: tell the still-blocked MCP caller rather than leaving it to time out, then
             // surface the failure on the processor too since this is a genuine I/O problem, not
             // an expected flow-design condition like a missing attribute.
-            serverService.completeInvocation(correlationId, "{\"error\":\"" + describeError(e) + "\"}", true);
+            serverService.completeInvocation(correlationId, "{\"error\":\"" + describeError(e) + "\"}", true, false);
             throw new ProcessException("Failed to read MCP response FlowFile content", e);
         }
 
         final boolean isError = Boolean.parseBoolean(flowFile.getAttribute(isErrorAttributeName));
 
-        serverService.completeInvocation(correlationId, responseJson, isError);
+        serverService.completeInvocation(correlationId, responseJson, isError, structuredContent);
         session.transfer(flowFile, SUCCESS);
         session.getProvenanceReporter().send(flowFile, "mcp-tool-response://" + correlationId, true);
     }

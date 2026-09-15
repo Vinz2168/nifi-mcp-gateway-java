@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class McpToolRequestTest {
@@ -30,10 +31,13 @@ class McpToolRequestTest {
         final AtomicInteger registerCalls = new AtomicInteger();
         final AtomicInteger deregisterCalls = new AtomicInteger();
         String registeredToolName;
+        String registeredOutputSchemaJson;
 
         @Override
-        public void registerTool(final String toolName, final String description, final String inputSchemaJson) {
+        public void registerTool(final String toolName, final String description, final String inputSchemaJson,
+                                  final String outputSchemaJson) {
             registeredToolName = toolName;
+            registeredOutputSchemaJson = outputSchemaJson;
             registerCalls.incrementAndGet();
         }
 
@@ -48,7 +52,8 @@ class McpToolRequestTest {
         }
 
         @Override
-        public void completeInvocation(final String correlationId, final String responseJson, final boolean isError) {
+        public void completeInvocation(final String correlationId, final String responseJson, final boolean isError,
+                                        final boolean structuredContent) {
             throw new UnsupportedOperationException("not exercised by McpToolRequest");
         }
     }
@@ -87,6 +92,22 @@ class McpToolRequestTest {
         flowFile.assertContentEquals("{\"text\":\"hi\"}");
 
         assertEquals(1, fakeService.deregisterCalls.get());
+    }
+
+    @Test
+    void outputSchemaPropertyIsForwardedToRegisterToolWhenSet() {
+        runner.setProperty(McpToolRequest.OUTPUT_SCHEMA, "{\"type\":\"object\"}");
+
+        runner.run();
+
+        assertEquals("{\"type\":\"object\"}", fakeService.registeredOutputSchemaJson);
+    }
+
+    @Test
+    void outputSchemaIsNullWhenLeftUnset() {
+        runner.run();
+
+        assertNull(fakeService.registeredOutputSchemaJson);
     }
 
     @Test

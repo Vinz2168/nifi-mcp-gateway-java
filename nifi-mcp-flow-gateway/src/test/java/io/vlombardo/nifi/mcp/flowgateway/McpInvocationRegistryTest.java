@@ -30,12 +30,13 @@ class McpInvocationRegistryTest {
         assertEquals("echo", invocation.toolName());
         assertEquals(Map.of("text", "hi"), invocation.arguments());
 
-        registry.complete(invocation.correlationId(), "{\"text\":\"hi\"}", false);
+        registry.complete(invocation.correlationId(), "{\"text\":\"hi\"}", false, false);
 
         final McpInvocationRegistry.InvocationResult result =
                 registry.awaitResult(enqueued.correlationId(), enqueued.future(), 1000);
         assertEquals("{\"text\":\"hi\"}", result.responseJson());
         assertFalse(result.isError());
+        assertFalse(result.structuredContent());
     }
 
     @Test

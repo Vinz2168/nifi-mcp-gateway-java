@@ -6,6 +6,7 @@ import org.apache.nifi.annotation.documentation.Tags;
 import org.apache.nifi.annotation.lifecycle.OnScheduled;
 import org.apache.nifi.annotation.lifecycle.OnStopped;
 import org.apache.nifi.components.PropertyDescriptor;
+import org.apache.nifi.components.Validator;
 import org.apache.nifi.flowfile.FlowFile;
 import org.apache.nifi.processor.AbstractProcessor;
 import org.apache.nifi.processor.ProcessContext;
@@ -80,6 +81,19 @@ public class McpToolRequest extends AbstractProcessor {
             .addValidator(StandardValidators.NON_EMPTY_VALIDATOR)
             .build();
 
+    public static final PropertyDescriptor OUTPUT_SCHEMA = new PropertyDescriptor.Builder()
+            .name("output-schema")
+            .displayName("Output Schema (JSON Schema)")
+            .description("Raw JSON Schema object describing the shape of a successful response, e.g. "
+                    + "{\"type\":\"object\",\"properties\":{\"result\":{\"type\":\"string\"}},\"required\":[\"result\"]}. "
+                    + "Optional - leave unset for tools whose response is fine as unstructured text. When set, it is "
+                    + "shown to the MCP client in tools/list, and pairs with McpToolResponse's Structured Content "
+                    + "property: that property is what actually makes a given response conform to this schema, this "
+                    + "property only advertises the shape - nothing here validates the two agree.")
+            .required(false)
+            .addValidator(Validator.VALID)
+            .build();
+
     public static final PropertyDescriptor POLL_TIMEOUT_MILLIS = new PropertyDescriptor.Builder()
             .name("poll-timeout-millis")
             .displayName("Poll Timeout (ms)")
@@ -98,7 +112,7 @@ public class McpToolRequest extends AbstractProcessor {
             .build();
 
     private static final List<PropertyDescriptor> PROPERTY_DESCRIPTORS =
-            List.of(MCP_SERVER_SERVICE, TOOL_NAME, TOOL_DESCRIPTION, INPUT_SCHEMA, POLL_TIMEOUT_MILLIS);
+            List.of(MCP_SERVER_SERVICE, TOOL_NAME, TOOL_DESCRIPTION, INPUT_SCHEMA, OUTPUT_SCHEMA, POLL_TIMEOUT_MILLIS);
 
     private static final Set<Relationship> RELATIONSHIPS = Set.of(SUCCESS);
 
@@ -126,8 +140,9 @@ public class McpToolRequest extends AbstractProcessor {
 
         final String description = context.getProperty(TOOL_DESCRIPTION).getValue();
         final String inputSchemaJson = context.getProperty(INPUT_SCHEMA).getValue();
+        final String outputSchemaJson = context.getProperty(OUTPUT_SCHEMA).getValue();
 
-        serverService.registerTool(toolName, description, inputSchemaJson);
+        serverService.registerTool(toolName, description, inputSchemaJson, outputSchemaJson);
         getLogger().info("Registered MCP tool '{}' on {}", new Object[]{toolName, serverService});
     }
 
@@ -168,7 +183,7 @@ public class McpToolRequest extends AbstractProcessor {
             // no useful error.
             session.remove(flowFile);
             serverService.completeInvocation(invocation.correlationId(),
-                    "{\"error\":\"" + describeError(e) + "\"}", true);
+                    "{\"error\":\"" + describeError(e) + "\"}", true, false);
             throw new ProcessException("Failed to materialize MCP invocation as a FlowFile", e);
         }
 
