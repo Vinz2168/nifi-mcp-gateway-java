@@ -10,17 +10,27 @@
 
     <name>NiFi MCP Gateway</name>
     <description>
-        Embeds a Model Context Protocol (MCP) server inside Apache NiFi as a ReportingTask.
-        The task starts an embedded Jetty server hosting the MCP Java SDK's Streamable HTTP
-        transport, exposing read-only NiFi flow inspection as MCP tools. Tool handlers call
-        back into this NiFi instance's own REST API over mTLS (client certificate supplied by
-        an existing SSLContextProvider controller service), so the same authorization rules
-        NiFi already enforces for any REST client apply unchanged.
+        Two independent MCP capabilities for Apache NiFi, sharing only build infrastructure:
+
+        1) nifi-mcp-gateway-reporting-task / nifi-mcp-gateway-nar: embeds an MCP server inside
+           NiFi as a ReportingTask. The task starts an embedded Jetty server hosting the MCP
+           Java SDK's Streamable HTTP transport, exposing read-only NiFi flow inspection as MCP
+           tools. Tool handlers call back into this NiFi instance's own REST API over mTLS
+           (client certificate supplied by an existing SSLContextProvider controller service),
+           so the same authorization rules NiFi already enforces for any REST client apply
+           unchanged.
+
+        2) nifi-mcp-flow-gateway / nifi-mcp-flow-gateway-nar: lets a NiFi flow itself become an
+           MCP tool. A Controller Service hosts the embedded MCP server; McpToolRequest/
+           McpToolResponse processors register a tool and carry its invocation/response through
+           the canvas as FlowFiles. No dependency on capability (1) or its NiFiApiClient.
     </description>
 
     <modules>
         <module>nifi-mcp-gateway-reporting-task</module>
         <module>nifi-mcp-gateway-nar</module>
+        <module>nifi-mcp-flow-gateway</module>
+        <module>nifi-mcp-flow-gateway-nar</module>
     </modules>
 
     <properties>
@@ -47,6 +57,11 @@
         <jackson.version>2.18.2</jackson.version>
 
         <nifi.nar.plugin.version>2.3.0</nifi.nar.plugin.version>
+
+        <!-- Test-only, used by nifi-mcp-flow-gateway. Matches the versions NiFi 2.9.0's own
+             parent pom pins for junit-jupiter/mockito, even though this project does not
+             inherit from that parent. -->
+        <junit.version>6.0.3</junit.version>
     </properties>
 
     <dependencyManagement>
@@ -95,6 +110,25 @@
                 <groupId>com.fasterxml.jackson.core</groupId>
                 <artifactId>jackson-annotations</artifactId>
                 <version>2.22</version>
+            </dependency>
+
+            <dependency>
+                <groupId>org.apache.nifi</groupId>
+                <artifactId>nifi-mock</artifactId>
+                <version>${nifi.version}</version>
+                <scope>test</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.junit.jupiter</groupId>
+                <artifactId>junit-jupiter-api</artifactId>
+                <version>${junit.version}</version>
+                <scope>test</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.junit.jupiter</groupId>
+                <artifactId>junit-jupiter-engine</artifactId>
+                <version>${junit.version}</version>
+                <scope>test</scope>
             </dependency>
         </dependencies>
     </dependencyManagement>

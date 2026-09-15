@@ -1,0 +1,221 @@
+package io.vlombardo.nifi.mcp.flowgateway;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.modelcontextprotocol.json.McpJsonMapper;
+import io.modelcontextprotocol.json.jackson3.JacksonMcpJsonMapper;
+import io.modelcontextprotocol.server.McpServer;
+import io.modelcontextprotocol.server.McpServerFeatures.SyncToolSpecification;
+import io.modelcontextprotocol.server.McpSyncServer;
+import io.modelcontextprotocol.server.transport.HttpServletStreamableServerTransportProvider;
+import io.modelcontextprotocol.spec.McpSchema.CallToolResult;
+import io.modelcontextprotocol.spec.McpSchema.ServerCapabilities;
+import io.modelcontextprotocol.spec.McpSchema.Tool;
+import org.apache.nifi.annotation.documentation.CapabilityDescription;
+import org.apache.nifi.annotation.documentation.Tags;
+import org.apache.nifi.annotation.lifecycle.OnDisabled;
+import org.apache.nifi.annotation.lifecycle.OnEnabled;
+import org.apache.nifi.components.PropertyDescriptor;
+import org.apache.nifi.controller.AbstractControllerService;
+import org.apache.nifi.controller.ConfigurationContext;
+import org.apache.nifi.processor.util.StandardValidators;
+import org.eclipse.jetty.ee11.servlet.ServletContextHandler;
+import org.eclipse.jetty.ee11.servlet.ServletHolder;
+import org.eclipse.jetty.server.Server;
+import org.eclipse.jetty.server.ServerConnector;
+
+import java.util.List;
+import java.util.concurrent.TimeoutException;
+
+/**
+ * Single-node implementation of {@link McpServerService}: embeds Jetty + an MCP server and the
+ * {@link McpInvocationRegistry} correlation bookkeeping in one Controller Service, since on one
+ * node there is no network hop between "server" and "client" to justify splitting them (see the
+ * DistributedMapCacheServer/-ClientService discussion for when that split becomes worthwhile).
+ *
+ * <p>{@code onEnabled}/{@code onDisabled} bootstrap and tear down the same Jetty + MCP server
+ * pair a ReportingTask would build in {@code onScheduled}/{@code onStopped}, but as a Controller
+ * Service lifecycle instead, so this one instance can be shared by multiple
+ * {@code McpToolRequest}/{@code McpToolResponse} processors across the flow via
+ * {@code identifiesControllerService} - the reason this is a Controller Service and not a
+ * ReportingTask in the first place.
+ *
+ * <p>Tools are added/removed from the live {@code McpSyncServer} dynamically as
+ * {@code McpToolRequest} instances start/stop - there is no static tool list built once at
+ * startup; "what tools exist" is simply "which {@code McpToolRequest} processors are currently
+ * running".
+ */
+@Tags({"mcp", "model context protocol", "ai", "agent", "flow-tool"})
+@CapabilityDescription("Hosts an embedded MCP server (Streamable HTTP) and mediates request/response "
+        + "correlation between MCP tool calls and the NiFi flow that fulfills them, via McpToolRequest "
+        + "and McpToolResponse processors. Single-node implementation: not safe to rely on as a shared "
+        + "endpoint across a multi-node cluster without further work (see project notes on clustering).")
+public class StandardMcpServerService extends AbstractControllerService implements McpServerService {
+
+    public static final PropertyDescriptor MCP_BIND_ADDRESS = new PropertyDescriptor.Builder()
+            .name("mcp-bind-address")
+            .displayName("MCP Server Bind Address")
+            .description("Network interface the embedded MCP server binds to. Use 127.0.0.1 to restrict "
+                    + "access to processes on the same host - the common case for local development.")
+            .required(true)
+            .defaultValue("127.0.0.1")
+            .addValidator(StandardValidators.NON_EMPTY_VALIDATOR)
+            .build();
+
+    public static final PropertyDescriptor MCP_HTTP_PORT = new PropertyDescriptor.Builder()
+            .name("mcp-http-port")
+            .displayName("MCP Server Port")
+            .description("TCP port the embedded MCP server listens on.")
+            .required(true)
+            .defaultValue("8979")
+            .addValidator(StandardValidators.PORT_VALIDATOR)
+            .build();
+
+    public static final PropertyDescriptor INVOCATION_TIMEOUT_MILLIS = new PropertyDescriptor.Builder()
+            .name("invocation-timeout-millis")
+            .displayName("Invocation Timeout (ms)")
+            .description("How long an MCP tools/call request waits for McpToolResponse to complete it "
+                    + "before this service returns a timeout error to the MCP client. Must comfortably "
+                    + "exceed the slowest flow this service fronts.")
+            .required(true)
+            .defaultValue("30000")
+            .addValidator(StandardValidators.POSITIVE_LONG_VALIDATOR)
+            .build();
+
+    private static final List<PropertyDescriptor> PROPERTY_DESCRIPTORS =
+            List.of(MCP_BIND_ADDRESS, MCP_HTTP_PORT, INVOCATION_TIMEOUT_MILLIS);
+
+    private final ObjectMapper jacksonMapper = new ObjectMapper();
+    private final McpInvocationRegistry registry = new McpInvocationRegistry();
+
+    private volatile Server jettyServer;
+    private volatile McpSyncServer mcpServer;
+    private volatile McpJsonMapper mcpJsonMapper;
+    private volatile long invocationTimeoutMillis;
+
+    @Override
+    protected List<PropertyDescriptor> getSupportedPropertyDescriptors() {
+        return PROPERTY_DESCRIPTORS;
+    }
+
+    @OnEnabled
+    public void onEnabled(final ConfigurationContext context) throws Exception {
+        final String bindAddress = context.getProperty(MCP_BIND_ADDRESS).getValue();
+        final int port = context.getProperty(MCP_HTTP_PORT).asInteger();
+        invocationTimeoutMillis = context.getProperty(INVOCATION_TIMEOUT_MILLIS).asLong();
+
+        mcpJsonMapper = new JacksonMcpJsonMapper(tools.jackson.databind.json.JsonMapper.builder().build());
+
+        final HttpServletStreamableServerTransportProvider transportProvider =
+                HttpServletStreamableServerTransportProvider.builder()
+                        .mcpEndpoint("/mcp")
+                        .jsonMapper(mcpJsonMapper)
+                        .build();
+
+        mcpServer = McpServer.sync(transportProvider)
+                .serverInfo("nifi-mcp-flow-service", "0.1.0")
+                .instructions("Each tool here is backed directly by a NiFi flow. Calling a tool emits a "
+                        + "FlowFile for that flow to process and blocks for its response - there is no "
+                        + "phase gate and no NiFi-object model involved here.")
+                .jsonMapper(mcpJsonMapper)
+                .capabilities(ServerCapabilities.builder().tools(true).build())
+                .build();
+        // No tools registered yet at this point - McpToolRequest instances add their own via
+        // registerTool() as they start, independently of this service's own lifecycle.
+
+        final ServletContextHandler handler = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
+        handler.setContextPath("/");
+        handler.addServlet(new ServletHolder(transportProvider), "/mcp/*");
+
+        jettyServer = new Server();
+        final ServerConnector connector = new ServerConnector(jettyServer);
+        connector.setHost(bindAddress);
+        connector.setPort(port);
+        jettyServer.addConnector(connector);
+        jettyServer.setHandler(handler);
+        jettyServer.start();
+
+        getLogger().info("MCP Server Service listening on {}:{}/mcp", new Object[]{bindAddress, port});
+    }
+
+    @OnDisabled
+    public void onDisabled() throws Exception {
+        if (mcpServer != null) {
+            mcpServer.close();
+            mcpServer = null;
+        }
+        if (jettyServer != null) {
+            jettyServer.stop();
+            jettyServer = null;
+        }
+    }
+
+    @Override
+    public void registerTool(final String toolName, final String description, final String inputSchemaJson)
+            throws McpToolRegistrationException {
+        try {
+            registry.registerToolQueue(toolName);
+        } catch (final IllegalStateException e) {
+            throw new McpToolRegistrationException(e.getMessage());
+        }
+
+        final Tool toolDef = Tool.builder(toolName)
+                .description(description)
+                .inputSchema(mcpJsonMapper, inputSchemaJson)
+                .build();
+
+        final SyncToolSpecification spec = SyncToolSpecification.builder()
+                .tool(toolDef)
+                .callHandler((exchange, request) -> {
+                    try {
+                        final McpInvocationRegistry.Enqueued enqueued = registry.enqueue(toolName, request.arguments());
+                        final McpInvocationRegistry.InvocationResult result =
+                                registry.awaitResult(enqueued.correlationId(), enqueued.future(), invocationTimeoutMillis);
+                        return CallToolResult.builder()
+                                .addTextContent(result.responseJson())
+                                .isError(result.isError())
+                                .build();
+                    } catch (final TimeoutException e) {
+                        return CallToolResult.builder()
+                                .addTextContent("Error: tool '" + toolName + "' did not respond within "
+                                        + invocationTimeoutMillis + "ms")
+                                .isError(true)
+                                .build();
+                    } catch (final Exception e) {
+                        return CallToolResult.builder().addTextContent("Error: " + describeError(e)).isError(true).build();
+                    }
+                })
+                .build();
+
+        mcpServer.addTool(spec);
+    }
+
+    @Override
+    public void deregisterTool(final String toolName) {
+        // McpSyncServer.removeTool(String) confirmed against mcp-core 2.0.1 (javap on the actual
+        // jar) - mirrors addTool(SyncToolSpecification) as assumed, no signature surprises here.
+        mcpServer.removeTool(toolName);
+        registry.deregisterToolQueue(toolName);
+    }
+
+    @Override
+    public McpToolInvocation pollInvocation(final String toolName, final long maxWaitMillis) throws InterruptedException {
+        return registry.poll(toolName, maxWaitMillis);
+    }
+
+    @Override
+    public void completeInvocation(final String correlationId, final String responseJson, final boolean isError) {
+        registry.complete(correlationId, responseJson, isError);
+    }
+
+    private static String describeError(final Throwable t) {
+        Throwable current = t;
+        while (current != null) {
+            if (current.getMessage() != null) {
+                return current.getClass().getSimpleName() + ": " + current.getMessage();
+            }
+            current = current.getCause();
+        }
+        return t.getClass().getSimpleName();
+    }
+}
