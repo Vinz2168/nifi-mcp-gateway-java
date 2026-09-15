@@ -102,6 +102,20 @@ For the echo example above, that's:
    `echo` again - the `tools/call` result now carries the response under `structuredContent` too,
    not just as a text block.
 
+### If you forget step 2 (or the content isn't valid JSON)
+
+The MCP SDK itself enforces, at the protocol layer, that a tool with a declared output schema
+must return `structuredContent` - if you set an Output Schema on `McpToolRequest` but leave
+Structured Content `false` on `McpToolResponse`, the MCP client sees an error
+(`isError:true`, "Response missing structured content...") even though the NiFi flow behind it
+completed successfully on both processors' `success` relationship. That gap - flow says OK, MCP
+client says error, nothing visible in NiFi about why - is exactly the kind of thing that's easy to
+miss, so `StandardMcpServerService` logs a **Bulletin** (`getLogger().warn(...)`, visible on the
+controller service in the NiFi UI and in `nifi-app.log`) whenever this happens, and likewise for
+a timeout or for `Structured Content=true` on content that isn't valid JSON. Still: NiFi itself
+never learns that a *particular* MCP call failed after its FlowFile already succeeded - only that
+*some* call to that tool did.
+
 ## Manual end-to-end smoke test
 
 With the flow above running (bind `127.0.0.1:8979`, `/mcp` endpoint):

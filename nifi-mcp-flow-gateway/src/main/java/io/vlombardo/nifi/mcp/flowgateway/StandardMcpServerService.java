@@ -166,7 +166,8 @@ public class StandardMcpServerService extends AbstractControllerService implemen
                 .name(toolName)
                 .description(description)
                 .inputSchema(mcpJsonMapper, inputSchemaJson);
-        if (outputSchemaJson != null && !outputSchemaJson.isBlank()) {
+        final boolean hasOutputSchema = outputSchemaJson != null && !outputSchemaJson.isBlank();
+        if (hasOutputSchema) {
             toolBuilder.outputSchema(mcpJsonMapper, outputSchemaJson);
         }
         final Tool toolDef = toolBuilder.build();
@@ -178,6 +179,20 @@ public class StandardMcpServerService extends AbstractControllerService implemen
                         final McpInvocationRegistry.Enqueued enqueued = registry.enqueue(toolName, request.arguments());
                         final McpInvocationRegistry.InvocationResult result =
                                 registry.awaitResult(enqueued.correlationId(), enqueued.future(), invocationTimeoutMillis);
+
+                        // The MCP SDK itself enforces (outside this callHandler, after it returns)
+                        // that a tool with an output schema must produce structuredContent, and
+                        // turns the call into an MCP-level error if it doesn't. That enforcement is
+                        // invisible to NiFi - the flow behind McpToolRequest/McpToolResponse already
+                        // completed successfully by the time the SDK rejects the result - so warn
+                        // here too, proactively, while we still know which tool and why.
+                        if (hasOutputSchema && !result.structuredContent()) {
+                            getLogger().warn("Tool '{}' declares an output schema but its McpToolResponse completed "
+                                    + "this invocation with Structured Content disabled - the MCP client will see "
+                                    + "this call as an error (missing structured content), even though the NiFi "
+                                    + "flow itself completed without error.", new Object[]{toolName});
+                        }
+
                         final CallToolResult.Builder resultBuilder = CallToolResult.builder()
                                 .addTextContent(result.responseJson())
                                 .isError(result.isError());
@@ -189,12 +204,19 @@ public class StandardMcpServerService extends AbstractControllerService implemen
                         }
                         return resultBuilder.build();
                     } catch (final TimeoutException e) {
+                        getLogger().warn("Tool '{}' did not respond within {}ms - no McpToolResponse completed "
+                                + "this invocation in time.", new Object[]{toolName, invocationTimeoutMillis});
                         return CallToolResult.builder()
                                 .addTextContent("Error: tool '" + toolName + "' did not respond within "
                                         + invocationTimeoutMillis + "ms")
                                 .isError(true)
                                 .build();
                     } catch (final Exception e) {
+                        // Reaches here e.g. when Structured Content is enabled but the FlowFile
+                        // content isn't valid JSON, or isn't a JSON object - CallToolResult.Builder's
+                        // structuredContent(...) call above throws, caught right here, unlike the
+                        // hasOutputSchema check above which catches a *different*, SDK-side failure.
+                        getLogger().warn("Tool '{}' invocation failed: {}", new Object[]{toolName, describeError(e)});
                         return CallToolResult.builder().addTextContent("Error: " + describeError(e)).isError(true).build();
                     }
                 })
