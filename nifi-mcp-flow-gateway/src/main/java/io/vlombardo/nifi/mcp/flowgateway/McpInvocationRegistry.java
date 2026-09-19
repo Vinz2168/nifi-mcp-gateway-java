@@ -8,6 +8,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 /**
  * Tracks pending MCP tool invocations between the MCP call handler thread (which blocks on
@@ -87,12 +88,54 @@ final class McpInvocationRegistry {
     /**
      * Waits up to {@code timeoutMillis} for {@code future} (from {@link #enqueue}) to complete.
      * Removes the pending entry regardless of outcome, so a late {@link #complete} call after a
-     * timeout is a harmless no-op rather than a leak.
+     * timeout is a harmless no-op rather than a leak. Equivalent to the 5-arg overload with no
+     * remote fallback - a single blocking {@code future.get(timeoutMillis)}, unchanged from
+     * before cluster support existed.
      */
     InvocationResult awaitResult(final String correlationId, final CompletableFuture<InvocationResult> future, final long timeoutMillis)
             throws InterruptedException, TimeoutException {
+        return awaitResult(correlationId, future, timeoutMillis, null, 0L);
+    }
+
+    /**
+     * Same contract as the 3-arg {@link #awaitResult}, but when the local future doesn't complete
+     * within {@code pollSliceMillis}, {@code remoteFallback} is consulted before waiting on the
+     * next slice - meant for a caller that can check some cross-node store (e.g. a distributed
+     * cache) for a result completed by a different node. {@code remoteFallback} is never called
+     * when {@code remoteFallback} itself is {@code null} (the common, single-node case): this
+     * degrades to exactly the 3-arg overload's single {@code future.get(timeoutMillis)} call, with
+     * no slicing overhead. The overall wait still never exceeds {@code timeoutMillis}, measured
+     * from this call's start regardless of how many slices it takes, and the pending-results entry
+     * is removed exactly once, after the loop ends (success, remote fallback, or final timeout) -
+     * never on an intermediate slice's timeout, so a genuine local completion still racing to
+     * arrive during an earlier slice is never missed.
+     */
+    InvocationResult awaitResult(final String correlationId, final CompletableFuture<InvocationResult> future,
+                                  final long timeoutMillis, final Supplier<InvocationResult> remoteFallback,
+                                  final long pollSliceMillis)
+            throws InterruptedException, TimeoutException {
         try {
-            return future.get(timeoutMillis, TimeUnit.MILLISECONDS);
+            if (remoteFallback == null) {
+                return future.get(timeoutMillis, TimeUnit.MILLISECONDS);
+            }
+            final long deadline = System.currentTimeMillis() + timeoutMillis;
+            while (true) {
+                final long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0) {
+                    throw new TimeoutException("Invocation " + correlationId + " timed out after " + timeoutMillis + "ms");
+                }
+                final long slice = Math.min(remaining, pollSliceMillis);
+                try {
+                    return future.get(slice, TimeUnit.MILLISECONDS);
+                } catch (final TimeoutException sliceTimeout) {
+                    final InvocationResult remote = remoteFallback.get();
+                    if (remote != null) {
+                        return remote;
+                    }
+                    // Neither local nor remote produced a result yet - loop back and wait out
+                    // another slice, still bounded by the original deadline above.
+                }
+            }
         } catch (final java.util.concurrent.ExecutionException e) {
             throw new IllegalStateException("Invocation " + correlationId + " failed unexpectedly", e.getCause());
         } finally {
@@ -103,11 +146,18 @@ final class McpInvocationRegistry {
     /**
      * Completes a pending invocation. Unknown/already-resolved correlation ids are a normal race
      * (the MCP caller may already have timed out) and must not throw.
+     *
+     * @return {@code true} if a pending invocation was found (and completed) locally, {@code
+     * false} if this correlation id has no pending future in this registry - e.g. it belongs to an
+     * invocation that started on a different cluster node, for a caller that wants to fall back to
+     * some cross-node mechanism in that case.
      */
-    void complete(final String correlationId, final String responseJson, final boolean isError, final boolean structuredContent) {
+    boolean complete(final String correlationId, final String responseJson, final boolean isError, final boolean structuredContent) {
         final CompletableFuture<InvocationResult> future = pendingResults.get(correlationId);
         if (future != null) {
             future.complete(new InvocationResult(responseJson, isError, structuredContent));
+            return true;
         }
+        return false;
     }
 }

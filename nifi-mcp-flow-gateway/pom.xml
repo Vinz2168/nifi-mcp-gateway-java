@@ -21,6 +21,15 @@
             <artifactId>nifi-api</artifactId>
         </dependency>
 
+        <!-- DistributedMapCacheClient interface only (optional cluster-cache fallback in
+             StandardMcpServerService) - provided because the actual implementation
+             (DistributedMapCacheClientService or a third-party equivalent) is looked up across a
+             NAR boundary at runtime, same reasoning as nifi-api above. -->
+        <dependency>
+            <groupId>org.apache.nifi</groupId>
+            <artifactId>nifi-distributed-cache-client-service-api</artifactId>
+        </dependency>
+
         <!-- Everything below is bundled INSIDE this module's NAR (not provided): NAR
              classloaders are isolated per-extension-bundle, so there is no risk of clashing
              with whatever Jetty/Jackson version the NiFi framework, or the sibling

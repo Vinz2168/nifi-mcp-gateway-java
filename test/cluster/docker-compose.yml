@@ -1,0 +1,80 @@
+name: nifi-mcp-cluster-test
+
+services:
+  zookeeper:
+    image: zookeeper:3.9
+    container_name: nifi-mcp-cluster-zk
+    environment:
+      ZOO_4LW_COMMANDS_WHITELIST: srvr,ruok
+
+  nifi-node1:
+    image: apache/nifi:2.9.0
+    container_name: nifi-mcp-cluster-node1
+    hostname: nifi-node1
+    depends_on:
+      - zookeeper
+    ports:
+      - "18453:8443"
+    environment:
+      AUTH: tls
+      KEYSTORE_PATH: /opt/certs/nifi-node1-keystore.p12
+      KEYSTORE_TYPE: PKCS12
+      KEYSTORE_PASSWORD: changeit123
+      TRUSTSTORE_PATH: /opt/certs/truststore.p12
+      TRUSTSTORE_TYPE: PKCS12
+      TRUSTSTORE_PASSWORD: changeit123
+      INITIAL_ADMIN_IDENTITY: "CN=nifi-mcp-cluster-test"
+      NIFI_SENSITIVE_PROPS_KEY: "mcp-cluster-test-throwaway-key-not-for-prod"
+      NIFI_WEB_HTTPS_HOST: nifi-node1
+      NIFI_WEB_HTTPS_PORT: "8443"
+      NIFI_JVM_HEAP_INIT: 512m
+      NIFI_JVM_HEAP_MAX: 1g
+      NIFI_CLUSTER_IS_NODE: "true"
+      NIFI_CLUSTER_ADDRESS: nifi-node1
+      NIFI_CLUSTER_NODE_PROTOCOL_PORT: "11443"
+      NIFI_ZK_CONNECT_STRING: zookeeper:2181
+      NIFI_ELECTION_MAX_WAIT: "30 sec"
+      NIFI_ELECTION_MAX_CANDIDATES: "2"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - cp /opt/custom-config/authorizers.xml /opt/nifi/nifi-current/conf/authorizers.xml && exec /opt/nifi/scripts/start.sh
+    volumes:
+      - /tmp/nifi-mcp-cluster-certs:/opt/certs:ro
+      - /tmp/nifi-mcp-cluster-extensions:/opt/nifi/nifi-current/nar_extensions
+      - ./config/authorizers.xml:/opt/custom-config/authorizers.xml:ro
+
+  nifi-node2:
+    image: apache/nifi:2.9.0
+    container_name: nifi-mcp-cluster-node2
+    hostname: nifi-node2
+    depends_on:
+      - zookeeper
+    ports:
+      - "18454:8443"
+    environment:
+      AUTH: tls
+      KEYSTORE_PATH: /opt/certs/nifi-node2-keystore.p12
+      KEYSTORE_TYPE: PKCS12
+      KEYSTORE_PASSWORD: changeit123
+      TRUSTSTORE_PATH: /opt/certs/truststore.p12
+      TRUSTSTORE_TYPE: PKCS12
+      TRUSTSTORE_PASSWORD: changeit123
+      INITIAL_ADMIN_IDENTITY: "CN=nifi-mcp-cluster-test"
+      NIFI_SENSITIVE_PROPS_KEY: "mcp-cluster-test-throwaway-key-not-for-prod"
+      NIFI_WEB_HTTPS_HOST: nifi-node2
+      NIFI_WEB_HTTPS_PORT: "8443"
+      NIFI_JVM_HEAP_INIT: 512m
+      NIFI_JVM_HEAP_MAX: 1g
+      NIFI_CLUSTER_IS_NODE: "true"
+      NIFI_CLUSTER_ADDRESS: nifi-node2
+      NIFI_CLUSTER_NODE_PROTOCOL_PORT: "11443"
+      NIFI_ZK_CONNECT_STRING: zookeeper:2181
+      NIFI_ELECTION_MAX_WAIT: "30 sec"
+      NIFI_ELECTION_MAX_CANDIDATES: "2"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - cp /opt/custom-config/authorizers.xml /opt/nifi/nifi-current/conf/authorizers.xml && exec /opt/nifi/scripts/start.sh
+    volumes:
+      - /tmp/nifi-mcp-cluster-certs:/opt/certs:ro
+      - /tmp/nifi-mcp-cluster-extensions:/opt/nifi/nifi-current/nar_extensions
+      - ./config/authorizers.xml:/opt/custom-config/authorizers.xml:ro

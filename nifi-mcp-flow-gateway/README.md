@@ -168,13 +168,48 @@ check that `McpToolResponse` is actually running and connected downstream of `Mc
 
 ## Known limitations
 
-- **Single-node only.** `StandardMcpServerService` embeds both the MCP server and the
+- **Single-node by default.** `StandardMcpServerService` embeds both the MCP server and the
   request/response correlation bookkeeping (`McpInvocationRegistry`) in one JVM. On a multi-node
   NiFi cluster, only whichever node received a given `tools/call` can complete it - a client
-  connecting to a different node has no way to reach the invocation. Clustering support (splitting
-  the correlation registry out into its own protocol server, `DistributedMapCacheServer`-style) is
-  explicitly out of scope for this iteration; see the class Javadoc on `McpInvocationRegistry` and
-  `StandardMcpServerService`.
+  connecting to a different node has no way to reach the invocation. See "Optional cluster mode"
+  below for the opt-in fix, and its own remaining limits.
 - Tool names must be unique across every `McpToolRequest` sharing one `StandardMcpServerService` -
   registration fails `onScheduled` otherwise, by design (two processors silently fighting over one
   tool name is a flow bug, not a runtime condition to paper over).
+
+## Optional cluster mode
+
+`StandardMcpServerService`'s **Cluster Cache Client** property closes the single-node gap above
+for the case that actually causes it in practice: a connection between `McpToolRequest` and
+`McpToolResponse` (or anywhere downstream) with a **Load Balance Strategy** other than "Do not
+load balance", so the FlowFile carrying one invocation can finish its flow on a different cluster
+node than the one that received the original `tools/call`.
+
+**What it does.** When set, `completeInvocation` still tries the local
+`McpInvocationRegistry` first, exactly as today; only if nothing was pending locally (this node
+isn't the one that received the call) does it publish the result into the shared cache under key
+`mcp-result:<correlationId>`. The node actually waiting on that call polls the same cache, between
+slices of its wait, until it finds the result or its own Invocation Timeout elapses. Leaving the
+property unset keeps the service byte-for-byte identical to before this existed: one blocking
+`future.get(timeout)`, no cache traffic.
+
+**What it does not do.** It does not make the MCP endpoint itself reachable from every node -
+whichever node accepted the client's HTTP/SSE connection is still the only one that can write a
+response onto it (the same constraint `HandleHttpRequest`/`HandleHttpResponse` have with their own
+`HttpContextMap`). This only lets *other* nodes hand their result back to that node instead of the
+call timing out. There is also no TTL-based cleanup: a result published for an invocation whose
+caller already gave up (timed out locally before the remote result arrived) just sits in the cache
+until `DistributedMapCacheServer`'s own LRU/max-size eviction reclaims it - a documented trade-off,
+not an oversight.
+
+**Wiring it up.**
+
+1. Add a **`DistributedMapCacheServer`** controller service (ships with NiFi) on one cluster node,
+   and a **`DistributedMapCacheClientService`** on every node (including that one), each pointed at
+   that server's host/port. Any other controller service implementing
+   `DistributedMapCacheClient` works too - e.g. a Redis-backed one - `StandardMcpServerService`
+   only depends on the interface.
+2. On `StandardMcpServerService`, set **Cluster Cache Client** to that
+   `DistributedMapCacheClientService`. **Cluster Result Poll Interval (ms)** (default `250`)
+   controls how often a waiting node re-checks the cache; leave it well under the Invocation
+   Timeout.

@@ -17,16 +17,23 @@
         <source.skip>true</source.skip>
     </properties>
 
-    <!-- No parent NAR dependency: unlike nifi-mcp-gateway-nar (which needs
-         nifi-standard-services-api-nar so identifiesControllerService(SSLContextProvider.class)
-         can resolve an implementation living in a different NAR), McpServerService is both
-         defined and implemented inside this same NAR - nothing here is looked up across a NAR
-         boundary, so there is no classloader parent to declare. -->
+    <!-- Parent NAR: McpServerService itself is defined and implemented inside this same NAR
+         (nothing to declare for that), but StandardMcpServerService's optional Cluster Cache
+         Client property (identifiesControllerService(DistributedMapCacheClient.class)) resolves
+         an implementation - DistributedMapCacheClientService or a third-party equivalent - that
+         lives in a different NAR, same reasoning as nifi-mcp-gateway-nar's own dependency on this
+         same parent for SSLContextProvider. -->
     <dependencies>
         <dependency>
             <groupId>io.vlombardo.nifi.mcp</groupId>
             <artifactId>nifi-mcp-flow-gateway</artifactId>
             <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.nifi</groupId>
+            <artifactId>nifi-standard-services-api-nar</artifactId>
+            <version>${nifi.version}</version>
+            <type>nar</type>
         </dependency>
     </dependencies>
 
