@@ -147,6 +147,7 @@ public class McpToolResponse extends AbstractProcessor {
             return;
         }
 
+        final String originNode = flowFile.getAttribute(McpAttributes.ORIGIN_NODE);
         final String responseJson;
         try (InputStream in = session.read(flowFile)) {
             responseJson = new String(in.readAllBytes(), StandardCharsets.UTF_8);
@@ -155,13 +156,13 @@ public class McpToolResponse extends AbstractProcessor {
             // path: tell the still-blocked MCP caller rather than leaving it to time out, then
             // surface the failure on the processor too since this is a genuine I/O problem, not
             // an expected flow-design condition like a missing attribute.
-            serverService.completeInvocation(correlationId, "{\"error\":\"" + describeError(e) + "\"}", true, false);
+            serverService.completeInvocation(correlationId, originNode, "{\"error\":\"" + describeError(e) + "\"}", true, false);
             throw new ProcessException("Failed to read MCP response FlowFile content", e);
         }
 
         final boolean isError = Boolean.parseBoolean(flowFile.getAttribute(isErrorAttributeName));
 
-        serverService.completeInvocation(correlationId, responseJson, isError, structuredContent);
+        serverService.completeInvocation(correlationId, originNode, responseJson, isError, structuredContent);
         session.transfer(flowFile, SUCCESS);
         session.getProvenanceReporter().send(flowFile, "mcp-tool-response://" + correlationId, true);
     }

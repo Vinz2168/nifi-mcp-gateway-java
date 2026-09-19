@@ -52,8 +52,13 @@ class McpToolRequestTest {
         }
 
         @Override
-        public void completeInvocation(final String correlationId, final String responseJson, final boolean isError,
-                                        final boolean structuredContent) {
+        public String localNodeAddress() {
+            return "test-node";
+        }
+
+        @Override
+        public void completeInvocation(final String correlationId, final String originNode, final String responseJson,
+                                        final boolean isError, final boolean structuredContent) {
             throw new UnsupportedOperationException("not exercised by McpToolRequest");
         }
     }
@@ -89,6 +94,7 @@ class McpToolRequestTest {
         final MockFlowFile flowFile = flowFiles.get(0);
         flowFile.assertAttributeEquals(McpAttributes.CORRELATION_ID, "corr-1");
         flowFile.assertAttributeEquals(McpAttributes.TOOL_NAME, "echo");
+        flowFile.assertAttributeEquals(McpAttributes.ORIGIN_NODE, "test-node");
         flowFile.assertContentEquals("{\"text\":\"hi\"}");
 
         assertEquals(1, fakeService.deregisterCalls.get());

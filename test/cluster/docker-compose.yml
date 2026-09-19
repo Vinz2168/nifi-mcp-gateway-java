@@ -1,5 +1,12 @@
 name: nifi-mcp-cluster-test
 
+# Each node's own keystore is additionally mounted at the SAME in-container path
+# (/opt/local-certs/node-keystore.p12) on both nodes, distinct from its own KEYSTORE_PATH used for
+# NiFi's own HTTPS. This lets one flow-level StandardRestrictedSSLContextService property value
+# ("Keystore Filename": "/opt/local-certs/node-keystore.p12") resolve to a different, node-specific
+# keystore on each node - see setup_env.sh, and StandardMcpServerService's "Internal SSL Context
+# Service" property (nifi-mcp-flow-gateway/README.md "Optional cluster mode").
+
 services:
   zookeeper:
     image: zookeeper:3.9
@@ -40,6 +47,7 @@ services:
       - cp /opt/custom-config/authorizers.xml /opt/nifi/nifi-current/conf/authorizers.xml && exec /opt/nifi/scripts/start.sh
     volumes:
       - /tmp/nifi-mcp-cluster-certs:/opt/certs:ro
+      - /tmp/nifi-mcp-cluster-certs/nifi-node1-keystore.p12:/opt/local-certs/node-keystore.p12:ro
       - /tmp/nifi-mcp-cluster-extensions:/opt/nifi/nifi-current/nar_extensions
       - ./config/authorizers.xml:/opt/custom-config/authorizers.xml:ro
 
@@ -76,5 +84,6 @@ services:
       - cp /opt/custom-config/authorizers.xml /opt/nifi/nifi-current/conf/authorizers.xml && exec /opt/nifi/scripts/start.sh
     volumes:
       - /tmp/nifi-mcp-cluster-certs:/opt/certs:ro
+      - /tmp/nifi-mcp-cluster-certs/nifi-node2-keystore.p12:/opt/local-certs/node-keystore.p12:ro
       - /tmp/nifi-mcp-cluster-extensions:/opt/nifi/nifi-current/nar_extensions
       - ./config/authorizers.xml:/opt/custom-config/authorizers.xml:ro

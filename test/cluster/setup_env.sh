@@ -1,10 +1,12 @@
 #!/bin/bash
 # Brings up the 2-node NiFi cluster (docker-compose.yml), wires an echo tool with a
 # round-robin-load-balanced connection between McpToolRequest and McpToolResponse, and the
-# optional cluster cache (MapCacheServer/MapCacheClientService) that lets StandardMcpServerService
-# hand a result back across nodes. Idempotent-ish: safe to re-run after `docker compose down -v`
-# and rebuilding the NAR; NOT safe to re-run against an already-provisioned cluster (component ids
-# below are fixed to keep this script simple - `docker compose down -v` first).
+# optional cross-node push (an SSLContextService per node, reusing the same keystore/truststore
+# each container's own NiFi HTTPS already uses) that lets StandardMcpServerService hand a result
+# back to whichever node actually received the tools/call. Idempotent-ish: safe to re-run after
+# `docker compose down -v` and rebuilding the NAR; NOT safe to re-run against an
+# already-provisioned cluster (component ids below are fixed to keep this script simple -
+# `docker compose down -v` first).
 #
 # Prerequisites: ../../nifi-mcp-flow-gateway-nar/target/*.nar built, and copied into
 # /tmp/nifi-mcp-cluster-extensions (this script does the copy). generate_certs.sh must have been
@@ -87,19 +89,15 @@ grant "/data/process-groups/$ROOT_PG" read
 grant "/data/process-groups/$ROOT_PG" write
 grant "/provenance" read
 
-echo "Creating MapCacheServer..."
-CACHE_SERVER_ID=$(CURL -X POST -H "Content-Type: application/json" \
-  -d '{"revision":{"version":0},"component":{"type":"org.apache.nifi.distributed.cache.server.map.MapCacheServer","bundle":{"group":"org.apache.nifi","artifact":"nifi-distributed-cache-services-nar","version":"2.9.0"},"name":"mcp-cache-server"}}' \
+echo "Creating StandardRestrictedSSLContextService (one per node, each mounted to that node's own"
+echo "keystore at the same in-container path - see docker-compose.yml's local-node-keystore.p12 mount)..."
+SSL_SVC_ID=$(CURL -X POST -H "Content-Type: application/json" \
+  -d '{"revision":{"version":0},"component":{"type":"org.apache.nifi.ssl.StandardRestrictedSSLContextService","bundle":{"group":"org.apache.nifi","artifact":"nifi-ssl-context-service-nar","version":"2.9.0"},"name":"mcp-internal-tls","properties":{"Keystore Filename":"/opt/local-certs/node-keystore.p12","Keystore Password":"changeit123","Keystore Type":"PKCS12","Truststore Filename":"/opt/certs/truststore.p12","Truststore Password":"changeit123","Truststore Type":"PKCS12"}}}' \
   "https://nifi-node1:8443/nifi-api/process-groups/$ROOT_PG/controller-services" | python3 -c "import json,sys;print(json.load(sys.stdin)['id'])")
 
-echo "Creating MapCacheClientService (pointed at nifi-node1, where the server above actually runs)..."
-CACHE_CLIENT_ID=$(CURL -X POST -H "Content-Type: application/json" \
-  -d '{"revision":{"version":0},"component":{"type":"org.apache.nifi.distributed.cache.client.MapCacheClientService","bundle":{"group":"org.apache.nifi","artifact":"nifi-distributed-cache-services-nar","version":"2.9.0"},"name":"mcp-cache-client","properties":{"Server Hostname":"nifi-node1","Server Port":"4557"}}}' \
-  "https://nifi-node1:8443/nifi-api/process-groups/$ROOT_PG/controller-services" | python3 -c "import json,sys;print(json.load(sys.stdin)['id'])")
-
-echo "Creating StandardMcpServerService (Cluster Cache Client -> mcp-cache-client)..."
+echo "Creating StandardMcpServerService (Internal SSL Context Service -> mcp-internal-tls)..."
 MCP_SERVICE_ID=$(CURL -X POST -H "Content-Type: application/json" \
-  -d "{\"revision\":{\"version\":0},\"component\":{\"type\":\"io.vlombardo.nifi.mcp.flowgateway.StandardMcpServerService\",\"bundle\":{\"group\":\"io.vlombardo.nifi.mcp\",\"artifact\":\"nifi-mcp-flow-gateway-nar\",\"version\":\"0.1.0-SNAPSHOT\"},\"name\":\"mcp-server-service\",\"properties\":{\"mcp-bind-address\":\"0.0.0.0\",\"mcp-http-port\":\"8979\",\"cluster-cache-client\":\"$CACHE_CLIENT_ID\"}}}" \
+  -d "{\"revision\":{\"version\":0},\"component\":{\"type\":\"io.vlombardo.nifi.mcp.flowgateway.StandardMcpServerService\",\"bundle\":{\"group\":\"io.vlombardo.nifi.mcp\",\"artifact\":\"nifi-mcp-flow-gateway-nar\",\"version\":\"0.1.0-SNAPSHOT\"},\"name\":\"mcp-server-service\",\"properties\":{\"mcp-bind-address\":\"0.0.0.0\",\"mcp-http-port\":\"8979\",\"internal-ssl-context-service\":\"$SSL_SVC_ID\",\"internal-completion-port\":\"8980\"}}}" \
   "https://nifi-node1:8443/nifi-api/process-groups/$ROOT_PG/controller-services" | python3 -c "import json,sys;print(json.load(sys.stdin)['id'])")
 
 enable() {
@@ -108,8 +106,7 @@ enable() {
   CURL -X PUT -H "Content-Type: application/json" -d "{\"revision\":{\"version\":$ver},\"state\":\"ENABLED\"}" \
     "https://nifi-node1:8443/nifi-api/controller-services/$id/run-status" -o /dev/null -w "  enable $id: %{http_code}\n"
 }
-enable "$CACHE_SERVER_ID"; sleep 2
-enable "$CACHE_CLIENT_ID"; sleep 2
+enable "$SSL_SVC_ID"; sleep 2
 enable "$MCP_SERVICE_ID"; sleep 2
 
 echo "Creating McpToolRequest (tool: echo)..."
@@ -143,9 +140,9 @@ Environment ready.
   REST API: https://localhost:18453/nifi-api (node1) / https://localhost:18454/nifi-api (node2)
   mTLS identity: $CERTS/client.{crt,key}, CA $CERTS/ca.crt
 
-Smoke test (round-robin will route roughly half the calls to node2; with Cluster Cache Client
-wired as above they should all still succeed - see ../nifi-mcp-flow-gateway/README.md "Optional
-cluster mode" for what happens if you disable it):
+Smoke test (round-robin will route roughly half the calls to node2; with Internal SSL Context
+Service wired as above they should all still succeed - see ../nifi-mcp-flow-gateway/README.md
+"Optional cluster mode" for what happens if you disable it):
 
   docker run --rm -i --network nifi-mcp-cluster-test_default curlimages/curl:latest sh -c '
     curl -sD /tmp/h.txt http://nifi-node1:8979/mcp -H "Content-Type: application/json" \\

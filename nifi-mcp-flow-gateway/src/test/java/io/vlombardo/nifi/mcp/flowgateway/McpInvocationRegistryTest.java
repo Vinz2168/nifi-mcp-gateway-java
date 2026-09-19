@@ -5,7 +5,6 @@ import org.junit.jupiter.api.Test;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -98,53 +97,5 @@ class McpInvocationRegistryTest {
         // An id that was never issued by this registry at all - e.g. it belongs to an invocation
         // that started on a different cluster node.
         assertFalse(registry.complete("no-such-correlation-id", "{}", false, false));
-    }
-
-    @Test
-    void awaitResultWithFallbackReturnsTheRemoteResultWhenTheLocalFutureNeverCompletes() throws Exception {
-        registry.registerToolQueue("echo");
-        final McpInvocationRegistry.Enqueued enqueued = registry.enqueue("echo", Map.of());
-
-        final McpInvocationRegistry.InvocationResult remoteResult =
-                new McpInvocationRegistry.InvocationResult("{\"from\":\"another-node\"}", false, false);
-
-        final McpInvocationRegistry.InvocationResult result = registry.awaitResult(
-                enqueued.correlationId(), enqueued.future(), 2000, () -> remoteResult, 50);
-        assertEquals(remoteResult, result);
-    }
-
-    @Test
-    void awaitResultWithFallbackStillTimesOutAtTheFullTimeoutWhenTheFallbackNeverProducesAResult() {
-        registry.registerToolQueue("echo");
-        final McpInvocationRegistry.Enqueued enqueued = registry.enqueue("echo", Map.of());
-
-        final long start = System.currentTimeMillis();
-        assertThrows(TimeoutException.class, () -> registry.awaitResult(
-                enqueued.correlationId(), enqueued.future(), 300, () -> null, 50));
-        final long elapsed = System.currentTimeMillis() - start;
-
-        // Bounded by the overall timeout (300ms), not by one poll slice (50ms) - a generous upper
-        // bound keeps this from flaking on a slow CI box while still catching "only waited one
-        // slice" regressions (which would come in well under 300ms).
-        assertTrue(elapsed >= 300, "expected to wait out the full timeout, only waited " + elapsed + "ms");
-        assertTrue(elapsed < 1500, "expected to stop close to the timeout, actually waited " + elapsed + "ms");
-    }
-
-    @Test
-    void awaitResultWithFallbackPrefersALocalCompletionOverTheFallback() throws Exception {
-        registry.registerToolQueue("echo");
-        final McpInvocationRegistry.Enqueued enqueued = registry.enqueue("echo", Map.of());
-        registry.complete(enqueued.correlationId(), "{\"from\":\"local\"}", false, false);
-
-        final AtomicInteger fallbackCalls = new AtomicInteger();
-        final McpInvocationRegistry.InvocationResult result = registry.awaitResult(
-                enqueued.correlationId(), enqueued.future(), 2000,
-                () -> {
-                    fallbackCalls.incrementAndGet();
-                    return new McpInvocationRegistry.InvocationResult("{\"from\":\"remote\"}", false, false);
-                }, 50);
-
-        assertEquals("{\"from\":\"local\"}", result.responseJson());
-        assertEquals(0, fallbackCalls.get(), "fallback should never be consulted once the local future is already done");
     }
 }

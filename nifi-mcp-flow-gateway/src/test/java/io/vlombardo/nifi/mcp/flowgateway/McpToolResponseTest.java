@@ -23,6 +23,7 @@ class McpToolResponseTest {
 
         final AtomicInteger completeCalls = new AtomicInteger();
         String lastCorrelationId;
+        String lastOriginNode;
         String lastResponseJson;
         boolean lastIsError;
         boolean lastStructuredContent;
@@ -44,10 +45,16 @@ class McpToolResponseTest {
         }
 
         @Override
-        public void completeInvocation(final String correlationId, final String responseJson, final boolean isError,
-                                        final boolean structuredContent) {
+        public String localNodeAddress() {
+            throw new UnsupportedOperationException("not exercised by McpToolResponse");
+        }
+
+        @Override
+        public void completeInvocation(final String correlationId, final String originNode, final String responseJson,
+                                        final boolean isError, final boolean structuredContent) {
             completeCalls.incrementAndGet();
             lastCorrelationId = correlationId;
+            lastOriginNode = originNode;
             lastResponseJson = responseJson;
             lastIsError = isError;
             lastStructuredContent = structuredContent;
@@ -91,6 +98,17 @@ class McpToolResponseTest {
         runner.run();
 
         assertTrue(fakeService.lastStructuredContent);
+    }
+
+    @Test
+    void originNodeAttributeIsForwardedToCompleteInvocation() {
+        runner.enqueue("{\"result\":\"hi\"}", Map.of(
+                McpAttributes.CORRELATION_ID, "corr-4",
+                McpAttributes.ORIGIN_NODE, "nifi-node1"));
+
+        runner.run();
+
+        assertEquals("nifi-node1", fakeService.lastOriginNode);
     }
 
     @Test

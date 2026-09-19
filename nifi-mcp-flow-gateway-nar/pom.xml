@@ -18,11 +18,11 @@
     </properties>
 
     <!-- Parent NAR: McpServerService itself is defined and implemented inside this same NAR
-         (nothing to declare for that), but StandardMcpServerService's optional Cluster Cache
-         Client property (identifiesControllerService(DistributedMapCacheClient.class)) resolves
-         an implementation - DistributedMapCacheClientService or a third-party equivalent - that
-         lives in a different NAR, same reasoning as nifi-mcp-gateway-nar's own dependency on this
-         same parent for SSLContextProvider. -->
+         (nothing to declare for that), but StandardMcpServerService's optional Internal SSL
+         Context Service property (identifiesControllerService(SSLContextProvider.class)) resolves
+         an implementation - StandardRestrictedSSLContextService or a third-party equivalent - that
+         lives in a different NAR. Same reasoning, and the same parent NAR, as
+         nifi-mcp-gateway-nar's own dependency on SSLContextProvider. -->
     <dependencies>
         <dependency>
             <groupId>io.vlombardo.nifi.mcp</groupId>

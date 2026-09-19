@@ -179,37 +179,37 @@ check that `McpToolResponse` is actually running and connected downstream of `Mc
 
 ## Optional cluster mode
 
-`StandardMcpServerService`'s **Cluster Cache Client** property closes the single-node gap above
-for the case that actually causes it in practice: a connection between `McpToolRequest` and
+`StandardMcpServerService`'s **Internal SSL Context Service** property closes the single-node gap
+above for the case that actually causes it in practice: a connection between `McpToolRequest` and
 `McpToolResponse` (or anywhere downstream) with a **Load Balance Strategy** other than "Do not
 load balance", so the FlowFile carrying one invocation can finish its flow on a different cluster
 node than the one that received the original `tools/call`.
 
-**What it does.** When set, `completeInvocation` still tries the local
-`McpInvocationRegistry` first, exactly as today; only if nothing was pending locally (this node
-isn't the one that received the call) does it publish the result into the shared cache under key
-`mcp-result:<correlationId>`. The node actually waiting on that call polls the same cache, between
-slices of its wait, until it finds the result or its own Invocation Timeout elapses. Leaving the
-property unset keeps the service byte-for-byte identical to before this existed: one blocking
-`future.get(timeout)`, no cache traffic.
+**What it does.** Every invocation's FlowFile carries an `mcp.origin.node` attribute -
+`McpToolRequest` stamps it with **This Node's Address** (defaults to `${hostname()}`) when it
+emits the FlowFile. When `completeInvocation` finds nothing pending in this node's own
+`McpInvocationRegistry`, it pushes the result directly to that origin node instead: a second Jetty
+connector, opened only when Internal SSL Context Service is set, listens on **Internal Completion
+Port** and requires a client certificate trusted by the same service's truststore for every
+request. No shared cache, no polling - the origin node's `tools/call` handler just blocks on its
+local future exactly as it always did, and the push completes that same future directly when it
+arrives. Leaving the property unset keeps the service byte-for-byte identical to before this
+existed: one Jetty connector, a single blocking `future.get(timeout)`.
 
-**What it does not do.** It does not make the MCP endpoint itself reachable from every node -
-whichever node accepted the client's HTTP/SSE connection is still the only one that can write a
+**What it does not do.** It does not make the public MCP endpoint itself reachable from every node
+- whichever node accepted the client's HTTP/SSE connection is still the only one that can write a
 response onto it (the same constraint `HandleHttpRequest`/`HandleHttpResponse` have with their own
 `HttpContextMap`). This only lets *other* nodes hand their result back to that node instead of the
-call timing out. There is also no TTL-based cleanup: a result published for an invocation whose
-caller already gave up (timed out locally before the remote result arrived) just sits in the cache
-until `DistributedMapCacheServer`'s own LRU/max-size eviction reclaims it - a documented trade-off,
-not an oversight.
+call timing out.
 
 **Wiring it up.**
 
-1. Add a **`DistributedMapCacheServer`** controller service (ships with NiFi) on one cluster node,
-   and a **`DistributedMapCacheClientService`** on every node (including that one), each pointed at
-   that server's host/port. Any other controller service implementing
-   `DistributedMapCacheClient` works too - e.g. a Redis-backed one - `StandardMcpServerService`
-   only depends on the interface.
-2. On `StandardMcpServerService`, set **Cluster Cache Client** to that
-   `DistributedMapCacheClientService`. **Cluster Result Poll Interval (ms)** (default `250`)
-   controls how often a waiting node re-checks the cache; leave it well under the Invocation
-   Timeout.
+1. Configure an **`SSLContextService`** (e.g. `StandardRestrictedSSLContextService`) on every node,
+   pointed at the same keystore/truststore already securing this NiFi cluster's own inter-node
+   traffic - that reuse is what restricts the internal endpoint to other cluster nodes rather than
+   anyone who can reach the port.
+2. On `StandardMcpServerService`, set **Internal SSL Context Service** to that service, and
+   **Internal Completion Port** (default `8980`) to the same port number on every node - a node
+   pushes to another node's address on this same port, so it can't differ node to node. Leave
+   **This Node's Address** at its default (`${hostname()}`) unless the JVM's own hostname isn't
+   what other nodes would use to reach it.
