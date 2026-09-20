@@ -1,10 +1,28 @@
 # NiFi MCP Gateway (Java, in-JVM)
 
-Embeds a Model Context Protocol server directly inside Apache NiFi 2.x, as a **ReportingTask**
-(not a ControllerService: NiFi Python doesn't support Controller Services at all, and even in
+Two independent MCP capabilities for Apache NiFi, sharing only build infrastructure (see the
+root `pom.xml`'s multi-module layout). Neither depends on the other - pick the one that matches
+the direction you need:
+
+1. **`nifi-mcp-gateway-reporting-task` / `nifi-mcp-gateway-nar`** - *NiFi exposed to an agent.*
+   Embeds an MCP server directly inside NiFi as a **ReportingTask**, so an MCP client can drive
+   NiFi's own administrative REST API remotely: list/create/start/stop processors, connections,
+   controller services, process groups, and more (71 tools total). Documented in the rest of
+   **this file**.
+2. **`nifi-mcp-flow-gateway` / `nifi-mcp-flow-gateway-nar`** - *a flow exposed as an agent's
+   tool.* The other direction: a NiFi flow you build on the canvas *becomes* an MCP tool. A
+   Controller Service (`StandardMcpServerService`) hosts the embedded MCP server; a processor
+   pair (`McpToolRequest`/`McpToolResponse`) lets any flow - a query, a transformation, a call to
+   another system - serve as that tool's implementation, with optional multi-node cluster
+   support. Documented in
+   **[`nifi-mcp-flow-gateway/README.md`](nifi-mcp-flow-gateway/README.md)**.
+
+## Capability 1: embedded MCP server (ReportingTask)
+
+Not a ControllerService: NiFi Python doesn't support Controller Services at all, and even in
 Java, ReportingTasks are the extension point meant for "always-on background capability, not
 tied to the flow graph" - unlike a ControllerService a ReportingTask doesn't need any processor
-to reference it, it's added directly under `Controller Settings -> Reporting Tasks`).
+to reference it, it's added directly under `Controller Settings -> Reporting Tasks`.
 
 It is the in-JVM counterpart to `../NiFi-MCP-Server-cloudera` (a standalone Python MCP server
 that talks to NiFi remotely). This project reuses the same idea and the same REST endpoints,

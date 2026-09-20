@@ -1,16 +1,17 @@
 # NiFi MCP Flow Gateway
 
 Lets a NiFi flow *become* an MCP tool, instead of NiFi being driven by an MCP client from the
-outside. This is a separate capability from `../nifi-mcp-gateway-reporting-task` (which embeds an
-MCP server that calls back into NiFi's own REST API to inspect/manage the flow) - this module has
-no dependency on that one or its `NiFiApiClient`. The only thing shared is the root `pom.xml`'s
-pinned dependency versions (mcp-core, Jetty 12/EE11, Jackson).
+outside. This is a separate capability from [`../nifi-mcp-gateway-reporting-task`](../README.md)
+(which embeds an MCP server that calls back into NiFi's own REST API to inspect/manage the flow)
+- this module has no dependency on that one or its `NiFiApiClient`. The only thing shared is the
+root `pom.xml`'s pinned dependency versions (mcp-core, Jetty 12/EE11, Jackson).
 
 Three components, all in this one NAR:
 
 - **`StandardMcpServerService`** (Controller Service) - embeds Jetty + an MCP server
   (`McpSyncServer`, Streamable HTTP) and the request/response correlation bookkeeping. One
-  instance = one bind address/port = one MCP server. Single-node only (see "Known limitations").
+  instance = one bind address/port = one MCP server. Single-node by default, with optional
+  multi-node cluster support (see "Optional cluster mode" below).
 - **`McpToolRequest`** (Processor) - registers one MCP tool on the configured
   `StandardMcpServerService` and, on every `onTrigger`, polls for the next invocation of that
   tool. Emits one FlowFile per invocation on `success`: content is the tool call's arguments as a
