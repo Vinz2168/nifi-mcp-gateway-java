@@ -1,6 +1,6 @@
 # NiFi MCP Gateway (Java, in-JVM)
 
-Two independent MCP capabilities for Apache NiFi, sharing only build infrastructure (see the
+Three independent MCP capabilities for Apache NiFi, sharing only build infrastructure (see the
 root `pom.xml`'s multi-module layout). Neither depends on the other - pick the one that matches
 the direction you need:
 
@@ -16,6 +16,11 @@ the direction you need:
    another system - serve as that tool's implementation, with optional multi-node cluster
    support. Documented in
    **[`nifi-mcp-flow-gateway/README.md`](nifi-mcp-flow-gateway/README.md)**.
+3. **`nifi-mcp-client` / `nifi-mcp-client-nar`** - *NiFi as an MCP client.* The opposite
+   direction again: a flow *consumes* any remote MCP server (Streamable HTTP, legacy SSE or a
+   local STDIO process). A Controller Service (`StandardMcpClientService`) holds the session;
+   the `InvokeMcpServer` processor calls tools, reads resources and gets prompts per FlowFile.
+   Documented in **[`nifi-mcp-client/README.md`](nifi-mcp-client/README.md)**.
 
 ## Capability 1: embedded MCP server (ReportingTask)
 

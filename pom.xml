@@ -24,6 +24,11 @@
            MCP tool. A Controller Service hosts the embedded MCP server; McpToolRequest/
            McpToolResponse processors register a tool and carry its invocation/response through
            the canvas as FlowFiles. No dependency on capability (1) or its NiFiApiClient.
+
+        3) nifi-mcp-client / nifi-mcp-client-nar: the opposite direction - NiFi as an MCP *client*.
+           A Controller Service holds a session to any remote MCP server (Streamable HTTP, legacy
+           SSE or a local STDIO process); the InvokeMcpServer processor calls its tools, reads its
+           resources and fetches its prompts per FlowFile. Independent of (1) and (2).
     </description>
 
     <modules>
@@ -31,6 +36,8 @@
         <module>nifi-mcp-gateway-nar</module>
         <module>nifi-mcp-flow-gateway</module>
         <module>nifi-mcp-flow-gateway-nar</module>
+        <module>nifi-mcp-client</module>
+        <module>nifi-mcp-client-nar</module>
     </modules>
 
     <properties>
