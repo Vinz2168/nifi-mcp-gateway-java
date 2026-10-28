@@ -43,7 +43,7 @@ make NiFi an MCP *server*) - it only shares the build and the MCP Java SDK versi
 | Tool Name / Prompt Name / Resource URI | | Expression Language (FlowFile attributes) |
 | Arguments Source | FlowFile Content | Or `Arguments Property` |
 | Arguments | | JSON object, EL enabled - escape substituted values with `:escapeJson()` |
-| Output Content | Full Result (JSON) | Or `Text Only`: just the text parts, e.g. a tool's JSON payload ready for record processors |
+| Output Content | Full Result (JSON) | Or `Text Only`: just the text parts, e.g. a tool's JSON payload ready for record processors. Or `Structured Content (JSON)` (Call Tool only): the tool's `structuredContent`, falling back to the text parts when the server sends none |
 
 | Relationship | Content |
 |---|---|

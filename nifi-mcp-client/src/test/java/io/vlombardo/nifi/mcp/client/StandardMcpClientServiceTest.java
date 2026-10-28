@@ -87,6 +87,16 @@ class StandardMcpClientServiceTest {
         assertEquals("nope", failing.text());
 
         assertEquals("test-server/1.2.3", service.serverDescription());
+        assertEquals(null, echo.structuredContentJson());
+    }
+
+    @Test
+    void exposesStructuredContent() throws Exception {
+        runner.enableControllerService(service);
+
+        final McpCallResult quote = service.callTool("quote", null);
+        final Map<?, ?> structured = jsonMapper.readValue(quote.structuredContentJson(), Map.class);
+        assertEquals(Map.of("ticker", "VWCE.MI", "price", 120.5), structured);
     }
 
     @Test
@@ -169,7 +179,7 @@ class StandardMcpClientServiceTest {
         assertTrue(results.stream().allMatch(r -> r.getOutcome() == ConfigVerificationResult.Outcome.SUCCESSFUL),
                 results.toString());
         assertTrue(results.get(0).getExplanation().contains("test-server/1.2.3"));
-        assertTrue(results.get(1).getExplanation().contains("2 tool(s)"));
+        assertTrue(results.get(1).getExplanation().contains("3 tool(s)"));
     }
 
     @Test
@@ -220,6 +230,16 @@ class StandardMcpClientServiceTest {
                         .isError(true)
                         .build())
                 .build();
+        final SyncToolSpecification quote = SyncToolSpecification.builder()
+                .tool(McpSchema.Tool.builder().name("quote").description("Returns structured content")
+                        .inputSchema(jsonMapper, "{\"type\":\"object\"}")
+                        .build())
+                .callHandler((exchange, request) -> CallToolResult.builder()
+                        .content(List.of(new TextContent("{\"ticker\":\"VWCE.MI\",\"price\":120.5}")))
+                        .structuredContent(Map.of("ticker", "VWCE.MI", "price", 120.5))
+                        .isError(false)
+                        .build())
+                .build();
         final SyncResourceSpecification resource = new SyncResourceSpecification(
                 McpSchema.Resource.builder().uri("memo://greeting").name("greeting").mimeType("text/plain").build(),
                 (exchange, request) -> new McpSchema.ReadResourceResult(List.of(
@@ -235,7 +255,7 @@ class StandardMcpClientServiceTest {
                 .serverInfo("test-server", "1.2.3")
                 .jsonMapper(jsonMapper)
                 .capabilities(McpSchema.ServerCapabilities.builder().tools(true).resources(false, false).prompts(false).build())
-                .tools(echo, fails)
+                .tools(echo, fails, quote)
                 .resources(resource)
                 .prompts(prompt)
                 .build();

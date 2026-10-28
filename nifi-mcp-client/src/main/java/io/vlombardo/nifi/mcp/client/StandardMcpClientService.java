@@ -39,6 +39,7 @@ import org.apache.nifi.controller.ConfigurationContext;
 import org.apache.nifi.controller.VerifiableControllerService;
 import org.apache.nifi.expression.ExpressionLanguageScope;
 import org.apache.nifi.logging.ComponentLog;
+import org.apache.nifi.migration.PropertyConfiguration;
 import org.apache.nifi.processor.util.StandardValidators;
 import org.apache.nifi.ssl.SSLContextProvider;
 
@@ -113,8 +114,7 @@ public class StandardMcpClientService extends AbstractControllerService
     }
 
     public static final PropertyDescriptor TRANSPORT = new PropertyDescriptor.Builder()
-            .name("transport")
-            .displayName("Transport")
+            .name("Transport")
             .description("How to reach the MCP server.")
             .required(true)
             .allowableValues(Transport.class)
@@ -122,8 +122,7 @@ public class StandardMcpClientService extends AbstractControllerService
             .build();
 
     public static final PropertyDescriptor SERVER_URL = new PropertyDescriptor.Builder()
-            .name("server-url")
-            .displayName("Server URL")
+            .name("Server URL")
             .description("Full URL of the MCP endpoint, including its path - e.g. http://localhost:8977/mcp for "
                     + "Streamable HTTP, or http://localhost:8080/sse for the legacy SSE transport.")
             .required(true)
@@ -133,8 +132,7 @@ public class StandardMcpClientService extends AbstractControllerService
             .build();
 
     public static final PropertyDescriptor SSL_CONTEXT_SERVICE = new PropertyDescriptor.Builder()
-            .name("ssl-context-service")
-            .displayName("SSL Context Service")
+            .name("SSL Context Service")
             .description("Optional TLS configuration for https Server URLs. A keystore in it is presented as a "
                     + "client certificate (mTLS).")
             .required(false)
@@ -143,8 +141,7 @@ public class StandardMcpClientService extends AbstractControllerService
             .build();
 
     public static final PropertyDescriptor BEARER_TOKEN = new PropertyDescriptor.Builder()
-            .name("bearer-token")
-            .displayName("Bearer Token")
+            .name("Bearer Token")
             .description("Optional token sent as 'Authorization: Bearer <token>' on every HTTP request.")
             .required(false)
             .sensitive(true)
@@ -154,8 +151,7 @@ public class StandardMcpClientService extends AbstractControllerService
             .build();
 
     public static final PropertyDescriptor COMMAND = new PropertyDescriptor.Builder()
-            .name("command")
-            .displayName("Command")
+            .name("Command")
             .description("Executable that starts the MCP server, e.g. 'npx', 'uvx' or an absolute path.")
             .required(true)
             .expressionLanguageSupported(ExpressionLanguageScope.ENVIRONMENT)
@@ -164,8 +160,7 @@ public class StandardMcpClientService extends AbstractControllerService
             .build();
 
     public static final PropertyDescriptor COMMAND_ARGUMENTS = new PropertyDescriptor.Builder()
-            .name("command-arguments")
-            .displayName("Command Arguments")
+            .name("Command Arguments")
             .description("Arguments for the command, ONE PER LINE (so arguments may contain spaces), e.g.\n"
                     + "-y\n@modelcontextprotocol/server-filesystem\n/data")
             .required(false)
@@ -175,8 +170,7 @@ public class StandardMcpClientService extends AbstractControllerService
             .build();
 
     public static final PropertyDescriptor COMMAND_ENVIRONMENT = new PropertyDescriptor.Builder()
-            .name("command-environment")
-            .displayName("Command Environment")
+            .name("Command Environment")
             .description("Extra environment variables for the process, one KEY=VALUE per line.")
             .required(false)
             .sensitive(true)
@@ -185,8 +179,7 @@ public class StandardMcpClientService extends AbstractControllerService
             .build();
 
     public static final PropertyDescriptor CONNECT_TIMEOUT = new PropertyDescriptor.Builder()
-            .name("connect-timeout")
-            .displayName("Connect Timeout")
+            .name("Connect Timeout")
             .description("Maximum time to establish the HTTP connection and complete the MCP initialize handshake.")
             .required(true)
             .defaultValue("10 sec")
@@ -194,8 +187,7 @@ public class StandardMcpClientService extends AbstractControllerService
             .build();
 
     public static final PropertyDescriptor REQUEST_TIMEOUT = new PropertyDescriptor.Builder()
-            .name("request-timeout")
-            .displayName("Request Timeout")
+            .name("Request Timeout")
             .description("Maximum time to wait for the response to a single MCP request (e.g. one tool call). "
                     + "Long-running tools need a correspondingly long value.")
             .required(true)
@@ -204,8 +196,7 @@ public class StandardMcpClientService extends AbstractControllerService
             .build();
 
     public static final PropertyDescriptor CLIENT_NAME = new PropertyDescriptor.Builder()
-            .name("client-name")
-            .displayName("Client Name")
+            .name("Client Name")
             .description("Name this client reports in the MCP initialize handshake (clientInfo.name).")
             .required(true)
             .defaultValue("apache-nifi")
@@ -235,6 +226,21 @@ public class StandardMcpClientService extends AbstractControllerService
     @Override
     protected List<PropertyDescriptor> getSupportedPropertyDescriptors() {
         return PROPERTY_DESCRIPTORS;
+    }
+
+    @Override
+    public void migrateProperties(final PropertyConfiguration config) {
+        // Property names used to be kebab-case ids with a separate display name.
+        config.renameProperty("transport", TRANSPORT.getName());
+        config.renameProperty("server-url", SERVER_URL.getName());
+        config.renameProperty("ssl-context-service", SSL_CONTEXT_SERVICE.getName());
+        config.renameProperty("bearer-token", BEARER_TOKEN.getName());
+        config.renameProperty("command", COMMAND.getName());
+        config.renameProperty("command-arguments", COMMAND_ARGUMENTS.getName());
+        config.renameProperty("command-environment", COMMAND_ENVIRONMENT.getName());
+        config.renameProperty("connect-timeout", CONNECT_TIMEOUT.getName());
+        config.renameProperty("request-timeout", REQUEST_TIMEOUT.getName());
+        config.renameProperty("client-name", CLIENT_NAME.getName());
     }
 
     @Override
@@ -306,7 +312,8 @@ public class StandardMcpClientService extends AbstractControllerService
         final CallToolResult result = execute(c -> c.callTool(new CallToolRequest(toolName, arguments)));
         final String text = joinText(result.content() == null ? List.of() : result.content().stream()
                 .map(StandardMcpClientService::textOf).toList());
-        return new McpCallResult(toJson(result), text, Boolean.TRUE.equals(result.isError()));
+        final String structured = result.structuredContent() == null ? null : toJson(result.structuredContent());
+        return new McpCallResult(toJson(result), text, Boolean.TRUE.equals(result.isError()), structured);
     }
 
     @Override

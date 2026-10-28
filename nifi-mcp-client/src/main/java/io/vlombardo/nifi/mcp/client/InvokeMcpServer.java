@@ -10,8 +10,11 @@ import org.apache.nifi.annotation.documentation.SeeAlso;
 import org.apache.nifi.annotation.documentation.Tags;
 import org.apache.nifi.components.DescribedValue;
 import org.apache.nifi.components.PropertyDescriptor;
+import org.apache.nifi.components.ValidationContext;
+import org.apache.nifi.components.ValidationResult;
 import org.apache.nifi.expression.ExpressionLanguageScope;
 import org.apache.nifi.flowfile.FlowFile;
+import org.apache.nifi.migration.PropertyConfiguration;
 import org.apache.nifi.processor.AbstractProcessor;
 import org.apache.nifi.processor.ProcessContext;
 import org.apache.nifi.processor.ProcessSession;
@@ -22,8 +25,11 @@ import org.apache.nifi.processor.util.StandardValidators;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -133,7 +139,10 @@ public class InvokeMcpServer extends AbstractProcessor {
         FULL_RESULT("Full Result (JSON)", "The complete MCP result object as JSON, including non-text content, "
                 + "structuredContent and _meta"),
         TEXT("Text Only", "Only the text parts of the result, joined by newlines. For a tool returning JSON as text "
-                + "this is that JSON, ready for record processors");
+                + "this is that JSON, ready for record processors"),
+        STRUCTURED_CONTENT("Structured Content (JSON)", "Call Tool only: the tool's structuredContent object, ready "
+                + "for record processors. For a tool that returns no structuredContent, falls back to Text Only, "
+                + "which by the MCP specification should then hold the same JSON serialized as text");
 
         private final String displayName;
         private final String description;
@@ -160,16 +169,14 @@ public class InvokeMcpServer extends AbstractProcessor {
     }
 
     public static final PropertyDescriptor MCP_CLIENT_SERVICE = new PropertyDescriptor.Builder()
-            .name("mcp-client-service")
-            .displayName("MCP Client Service")
+            .name("MCP Client Service")
             .description("Holds the session to the MCP server to invoke.")
             .required(true)
             .identifiesControllerService(McpClientService.class)
             .build();
 
     public static final PropertyDescriptor OPERATION = new PropertyDescriptor.Builder()
-            .name("operation")
-            .displayName("Operation")
+            .name("Operation")
             .description("The MCP request to perform.")
             .required(true)
             .allowableValues(Operation.class)
@@ -177,8 +184,7 @@ public class InvokeMcpServer extends AbstractProcessor {
             .build();
 
     public static final PropertyDescriptor TOOL_NAME = new PropertyDescriptor.Builder()
-            .name("tool-name")
-            .displayName("Tool Name")
+            .name("Tool Name")
             .description("Name of the tool to call, exactly as listed by the server.")
             .required(true)
             .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
@@ -187,8 +193,7 @@ public class InvokeMcpServer extends AbstractProcessor {
             .build();
 
     public static final PropertyDescriptor PROMPT_NAME = new PropertyDescriptor.Builder()
-            .name("prompt-name")
-            .displayName("Prompt Name")
+            .name("Prompt Name")
             .description("Name of the prompt to get.")
             .required(true)
             .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
@@ -197,8 +202,7 @@ public class InvokeMcpServer extends AbstractProcessor {
             .build();
 
     public static final PropertyDescriptor RESOURCE_URI = new PropertyDescriptor.Builder()
-            .name("resource-uri")
-            .displayName("Resource URI")
+            .name("Resource URI")
             .description("URI of the resource to read, e.g. file:///logs/app.log.")
             .required(true)
             .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
@@ -207,8 +211,7 @@ public class InvokeMcpServer extends AbstractProcessor {
             .build();
 
     public static final PropertyDescriptor ARGUMENTS_SOURCE = new PropertyDescriptor.Builder()
-            .name("arguments-source")
-            .displayName("Arguments Source")
+            .name("Arguments Source")
             .description("Where the JSON arguments object comes from. Empty content / an empty property means no "
                     + "arguments. When the processor has no incoming connection, use Arguments Property.")
             .required(true)
@@ -218,8 +221,7 @@ public class InvokeMcpServer extends AbstractProcessor {
             .build();
 
     public static final PropertyDescriptor ARGUMENTS = new PropertyDescriptor.Builder()
-            .name("arguments")
-            .displayName("Arguments")
+            .name("Arguments")
             .description("JSON object of arguments, e.g. {\"path\": \"${absolute.path}${filename}\", \"limit\": 10}. "
                     + "Expression Language is evaluated first, so make sure substituted values are JSON-escaped "
                     + "(e.g. ${attr:escapeJson()}).")
@@ -230,8 +232,7 @@ public class InvokeMcpServer extends AbstractProcessor {
             .build();
 
     public static final PropertyDescriptor OUTPUT_CONTENT = new PropertyDescriptor.Builder()
-            .name("output-content")
-            .displayName("Output Content")
+            .name("Output Content")
             .description("What to write as the content of the result FlowFile. List operations always produce JSON.")
             .required(true)
             .allowableValues(OutputContent.class)
@@ -278,6 +279,37 @@ public class InvokeMcpServer extends AbstractProcessor {
     }
 
     @Override
+    protected Collection<ValidationResult> customValidate(final ValidationContext context) {
+        final List<ValidationResult> results = new ArrayList<>();
+        final Operation operation = Operation.valueOf(context.getProperty(OPERATION).getValue());
+        final String outputContent = context.getProperty(OUTPUT_CONTENT).getValue();
+        // Only where Output Content applies: a leftover value hidden by dependsOn must not invalidate List operations.
+        if ((operation == Operation.READ_RESOURCE || operation == Operation.GET_PROMPT)
+                && OutputContent.STRUCTURED_CONTENT.getValue().equals(outputContent)) {
+            results.add(new ValidationResult.Builder()
+                    .subject(OUTPUT_CONTENT.getDisplayName())
+                    .valid(false)
+                    .explanation(OutputContent.STRUCTURED_CONTENT.getDisplayName() + " is only available for "
+                            + Operation.CALL_TOOL.getDisplayName())
+                    .build());
+        }
+        return results;
+    }
+
+    @Override
+    public void migrateProperties(final PropertyConfiguration config) {
+        // Property names used to be kebab-case ids with a separate display name.
+        config.renameProperty("mcp-client-service", MCP_CLIENT_SERVICE.getName());
+        config.renameProperty("operation", OPERATION.getName());
+        config.renameProperty("tool-name", TOOL_NAME.getName());
+        config.renameProperty("prompt-name", PROMPT_NAME.getName());
+        config.renameProperty("resource-uri", RESOURCE_URI.getName());
+        config.renameProperty("arguments-source", ARGUMENTS_SOURCE.getName());
+        config.renameProperty("arguments", ARGUMENTS.getName());
+        config.renameProperty("output-content", OUTPUT_CONTENT.getName());
+    }
+
+    @Override
     public void onTrigger(final ProcessContext context, final ProcessSession session) throws ProcessException {
         FlowFile input = session.get();
         if (input == null && context.hasIncomingConnection()) {
@@ -290,8 +322,9 @@ public class InvokeMcpServer extends AbstractProcessor {
         final Operation operation = Operation.valueOf(context.getProperty(OPERATION).getValue());
         final boolean producesResult = operation == Operation.CALL_TOOL || operation == Operation.READ_RESOURCE
                 || operation == Operation.GET_PROMPT; // list operations have no Output Content choice
-        final boolean textOnly = producesResult
-                && OutputContent.valueOf(context.getProperty(OUTPUT_CONTENT).getValue()) == OutputContent.TEXT;
+        final OutputContent outputContent = producesResult
+                ? OutputContent.valueOf(context.getProperty(OUTPUT_CONTENT).getValue()) : OutputContent.FULL_RESULT;
+        final boolean textOnly = outputContent == OutputContent.TEXT;
 
         final Map<String, String> attributes = new HashMap<>();
         attributes.put(ATTR_OPERATION, operation.getDisplayName());
@@ -307,7 +340,12 @@ public class InvokeMcpServer extends AbstractProcessor {
                     final McpCallResult result = client.callTool(tool, arguments(context, session, input));
                     isError = result.isError();
                     attributes.put(ATTR_IS_ERROR, String.valueOf(isError));
-                    output = textOnly ? result.text() : result.resultJson();
+                    if (outputContent == OutputContent.STRUCTURED_CONTENT) {
+                        // Structured output is JSON by definition; the text fallback is JSON per the spec.
+                        output = result.structuredContentJson() != null ? result.structuredContentJson() : result.text();
+                    } else {
+                        output = textOnly ? result.text() : result.resultJson();
+                    }
                 }
                 case GET_PROMPT -> {
                     final String prompt = context.getProperty(PROMPT_NAME).evaluateAttributeExpressions(input).getValue();
@@ -348,9 +386,13 @@ public class InvokeMcpServer extends AbstractProcessor {
         result = session.write(result, out -> out.write(bytes));
         result = session.putAllAttributes(result, attributes);
 
-        session.getProvenanceReporter().fetch(result, "mcp://" + client.serverDescription() + "/"
-                + operation.name().toLowerCase() + (attributes.containsKey(ATTR_TARGET) ? "/" + attributes.get(ATTR_TARGET) : ""),
-                durationMillis);
+        final String transitUri = "mcp://" + client.serverDescription() + "/" + operation.name().toLowerCase(Locale.ROOT)
+                + (attributes.containsKey(ATTR_TARGET) ? "/" + attributes.get(ATTR_TARGET) : "");
+        if (input == null) {
+            session.getProvenanceReporter().receive(result, transitUri, durationMillis); // brand-new FlowFile
+        } else {
+            session.getProvenanceReporter().fetch(result, transitUri, durationMillis);
+        }
         session.transfer(result, isError ? TOOL_ERROR : SUCCESS);
         if (input != null) {
             session.transfer(input, ORIGINAL);

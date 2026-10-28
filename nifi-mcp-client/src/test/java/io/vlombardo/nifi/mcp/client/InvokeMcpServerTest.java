@@ -1,6 +1,7 @@
 package io.vlombardo.nifi.mcp.client;
 
 import org.apache.nifi.controller.AbstractControllerService;
+import org.apache.nifi.provenance.ProvenanceEventType;
 import org.apache.nifi.reporting.InitializationException;
 import org.apache.nifi.util.MockFlowFile;
 import org.apache.nifi.util.TestRunner;
@@ -187,6 +188,7 @@ class InvokeMcpServerTest {
 
         runner.assertAllFlowFilesTransferred(InvokeMcpServer.SUCCESS, 1);
         runner.getFlowFilesForRelationship(InvokeMcpServer.SUCCESS).get(0).assertContentEquals("{\"tools\":[]}");
+        assertEquals(ProvenanceEventType.RECEIVE, runner.getProvenanceEvents().get(0).getEventType());
     }
 
     @Test
@@ -201,5 +203,58 @@ class InvokeMcpServerTest {
         runner.assertTransferCount(InvokeMcpServer.FAILURE, 0);
         runner.assertTransferCount(InvokeMcpServer.SUCCESS, 0);
         assertNull(fake.lastArguments);
+    }
+
+    @Test
+    void migratesLegacyKebabCasePropertyNames() {
+        runner.removeProperty(InvokeMcpServer.MCP_CLIENT_SERVICE);
+        runner.setProperty("mcp-client-service", "mcp-client");
+        runner.setProperty("tool-name", "search");
+
+        runner.migrateProperties();
+
+        runner.enqueue("{}");
+        runner.run();
+
+        assertEquals("search", fake.lastToolName);
+        runner.assertTransferCount(InvokeMcpServer.SUCCESS, 1);
+    }
+
+    @Test
+    void writesStructuredContentWhenPresent() {
+        fake.nextResult = new McpCallResult("{\"full\":true}", "text", false, "{\"price\":1}");
+        runner.setProperty(InvokeMcpServer.TOOL_NAME, "search");
+        runner.setProperty(InvokeMcpServer.OUTPUT_CONTENT, InvokeMcpServer.OutputContent.STRUCTURED_CONTENT);
+        runner.enqueue("{}");
+
+        runner.run();
+
+        final MockFlowFile out = runner.getFlowFilesForRelationship(InvokeMcpServer.SUCCESS).get(0);
+        out.assertContentEquals("{\"price\":1}");
+        out.assertAttributeEquals("mime.type", "application/json");
+    }
+
+    @Test
+    void structuredContentFallsBackToTextWhenAbsent() {
+        fake.nextResult = new McpCallResult("{\"full\":true}", "{\"price\":2}", false);
+        runner.setProperty(InvokeMcpServer.TOOL_NAME, "search");
+        runner.setProperty(InvokeMcpServer.OUTPUT_CONTENT, InvokeMcpServer.OutputContent.STRUCTURED_CONTENT);
+        runner.enqueue("{}");
+
+        runner.run();
+
+        runner.getFlowFilesForRelationship(InvokeMcpServer.SUCCESS).get(0).assertContentEquals("{\"price\":2}");
+    }
+
+    @Test
+    void structuredContentIsInvalidForNonToolOperations() {
+        runner.setProperty(InvokeMcpServer.OPERATION, InvokeMcpServer.Operation.READ_RESOURCE);
+        runner.setProperty(InvokeMcpServer.RESOURCE_URI, "file:///x");
+        runner.setProperty(InvokeMcpServer.OUTPUT_CONTENT, InvokeMcpServer.OutputContent.STRUCTURED_CONTENT);
+        runner.assertNotValid();
+
+        // Hidden by dependsOn for List operations, so a leftover value must not block them.
+        runner.setProperty(InvokeMcpServer.OPERATION, InvokeMcpServer.Operation.LIST_TOOLS);
+        runner.assertValid();
     }
 }
