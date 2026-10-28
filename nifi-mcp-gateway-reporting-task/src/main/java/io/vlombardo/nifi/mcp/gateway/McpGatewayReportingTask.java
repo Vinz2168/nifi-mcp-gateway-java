@@ -122,9 +122,35 @@ public class McpGatewayReportingTask extends AbstractReportingTask {
             .allowableValues("Review", "Build", "Modify", "Operate", "All")
             .build();
 
+    public static final PropertyDescriptor INITIAL_DRY_RUN = new PropertyDescriptor.Builder()
+            .name("initial-dry-run")
+            .displayName("Initial Dry Run")
+            .description("Starting value of the dry-run flag (see the set_dry_run tool). While on, every "
+                    + "WRITE/CONTROL tool describes what it would do instead of calling the NiFi REST API - "
+                    + "read-only tools are never affected. Only matters when Enable Write Operations is true. "
+                    + "An MCP client can change this at runtime via set_dry_run without restarting this task - "
+                    + "this property only sets where each (re)start begins. Shared by every client connected to "
+                    + "this gateway, not per-session.")
+            .required(true)
+            .defaultValue("false")
+            .allowableValues("true", "false")
+            .build();
+
+    public static final PropertyDescriptor ENABLE_AUDIT_LOG = new PropertyDescriptor.Builder()
+            .name("enable-audit-log")
+            .displayName("Enable Audit Log")
+            .description("If true (default), every MCP tool call is written as a structured JSON line to this "
+                    + "reporting task's own NiFi log at INFO level - timestamp, tool name, arguments (with "
+                    + "password/token/credential/key/auth-like values redacted), and outcome (ok/dry_run/error). "
+                    + "Set to false to disable.")
+            .required(true)
+            .defaultValue("true")
+            .allowableValues("true", "false")
+            .build();
+
     private static final List<PropertyDescriptor> PROPERTY_DESCRIPTORS =
             List.of(NIFI_API_BASE_URL, SSL_CONTEXT_SERVICE, MCP_BIND_ADDRESS, MCP_HTTP_PORT, ENABLE_WRITE_OPERATIONS,
-                    INITIAL_NIFI_PHASE);
+                    INITIAL_NIFI_PHASE, INITIAL_DRY_RUN, ENABLE_AUDIT_LOG);
 
     private volatile Server jettyServer;
     private volatile McpSyncServer mcpServer;
@@ -172,7 +198,12 @@ public class McpGatewayReportingTask extends AbstractReportingTask {
         final boolean enableWriteOperations = context.getProperty(ENABLE_WRITE_OPERATIONS).asBoolean();
         final NiFiPhase initialPhase = NiFiPhase.parse(context.getProperty(INITIAL_NIFI_PHASE).getValue());
         final PhaseGate phaseGate = new PhaseGate(initialPhase);
-        McpToolRegistrar.registerTools(mcpServer, apiClient, mcpJsonMapper, jacksonMapper, enableWriteOperations, phaseGate);
+        final boolean initialDryRun = context.getProperty(INITIAL_DRY_RUN).asBoolean();
+        final DryRunGate dryRunGate = new DryRunGate(initialDryRun);
+        final boolean auditEnabled = context.getProperty(ENABLE_AUDIT_LOG).asBoolean();
+        final AuditLog auditLog = new AuditLog(getLogger(), jacksonMapper, auditEnabled);
+        McpToolRegistrar.registerTools(mcpServer, apiClient, mcpJsonMapper, jacksonMapper, enableWriteOperations,
+                phaseGate, dryRunGate, auditLog);
 
         // HttpServletStreamableServerTransportProvider extends HttpServlet directly, so it can
         // be registered like any other servlet.
@@ -188,8 +219,10 @@ public class McpGatewayReportingTask extends AbstractReportingTask {
         jettyServer.setHandler(handler);
         jettyServer.start();
 
-        getLogger().info("NiFi MCP Gateway listening on {}:{}/mcp, proxying to {} (write operations {}, initial phase {})",
-                new Object[]{bindAddress, port, apiBaseUrl, enableWriteOperations ? "ENABLED" : "disabled", initialPhase});
+        getLogger().info("NiFi MCP Gateway listening on {}:{}/mcp, proxying to {} (write operations {}, initial "
+                        + "phase {}, initial dry run {}, audit log {})",
+                new Object[]{bindAddress, port, apiBaseUrl, enableWriteOperations ? "ENABLED" : "disabled",
+                        initialPhase, initialDryRun, auditEnabled ? "enabled" : "disabled"});
     }
 
     @OnStopped
