@@ -36,6 +36,13 @@
             <artifactId>mcp</artifactId>
         </dependency>
 
+        <!-- Used directly (StandardMcpClientService's JSON mapper, InvokeMcpServer's JSON check), so
+             declared rather than relied on transitively; it is the same Jackson 3 the SDK brings. -->
+        <dependency>
+            <groupId>tools.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+
         <!-- Test only. Jetty hosts a real in-process MCP server so StandardMcpClientServiceTest
              exercises the actual wire protocol instead of a mock. -->
         <dependency>

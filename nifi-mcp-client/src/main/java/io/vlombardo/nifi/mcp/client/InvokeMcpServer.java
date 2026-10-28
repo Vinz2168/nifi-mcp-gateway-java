@@ -22,6 +22,10 @@ import org.apache.nifi.processor.Relationship;
 import org.apache.nifi.processor.exception.ProcessException;
 import org.apache.nifi.processor.util.StandardValidators;
 
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.json.JsonMapper;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -64,9 +68,14 @@ import java.util.Set;
         @WritesAttribute(attribute = InvokeMcpServer.ATTR_DURATION, description = "Request duration in milliseconds"),
         @WritesAttribute(attribute = InvokeMcpServer.ATTR_ERROR_MESSAGE, description = "Why the request failed "
                 + "(failure relationship only)"),
-        @WritesAttribute(attribute = "mime.type", description = "application/json or text/plain, depending on Output Content")
+        @WritesAttribute(attribute = "mime.type", description = "application/json or text/plain, depending on Output "
+                + "Content; for Structured Content falling back to text, application/json only if that text is valid JSON")
 })
 public class InvokeMcpServer extends AbstractProcessor {
+
+    private static final JsonMapper JSON_MAPPER = JsonMapper.builder()
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .build();
 
     static final String ATTR_OPERATION = "mcp.operation";
     static final String ATTR_TARGET = "mcp.target";
@@ -142,7 +151,8 @@ public class InvokeMcpServer extends AbstractProcessor {
                 + "this is that JSON, ready for record processors"),
         STRUCTURED_CONTENT("Structured Content (JSON)", "Call Tool only: the tool's structuredContent object, ready "
                 + "for record processors. For a tool that returns no structuredContent, falls back to Text Only, "
-                + "which by the MCP specification should then hold the same JSON serialized as text");
+                + "which by the MCP specification should then hold the same JSON serialized as text; when it does not, "
+                + "mime.type is set to text/plain");
 
         private final String displayName;
         private final String description;
@@ -332,6 +342,7 @@ public class InvokeMcpServer extends AbstractProcessor {
         final long start = System.nanoTime();
         final String output;
         boolean isError = false;
+        boolean jsonOutput = !textOnly;
         try {
             switch (operation) {
                 case CALL_TOOL -> {
@@ -342,7 +353,13 @@ public class InvokeMcpServer extends AbstractProcessor {
                     attributes.put(ATTR_IS_ERROR, String.valueOf(isError));
                     if (outputContent == OutputContent.STRUCTURED_CONTENT) {
                         // Structured output is JSON by definition; the text fallback is JSON per the spec.
-                        output = result.structuredContentJson() != null ? result.structuredContentJson() : result.text();
+                        if (result.structuredContentJson() != null) {
+                            output = result.structuredContentJson();
+                        } else {
+                            // Tools without an outputSchema often return plain text or markdown: don't label it JSON.
+                            output = result.text();
+                            jsonOutput = isJson(output);
+                        }
                     } else {
                         output = textOnly ? result.text() : result.resultJson();
                     }
@@ -379,7 +396,7 @@ public class InvokeMcpServer extends AbstractProcessor {
 
         attributes.put(ATTR_DURATION, String.valueOf(durationMillis));
         attributes.put(ATTR_SERVER, client.serverDescription());
-        attributes.put("mime.type", textOnly ? "text/plain" : "application/json");
+        attributes.put("mime.type", jsonOutput ? "application/json" : "text/plain");
 
         FlowFile result = input == null ? session.create() : session.create(input);
         final byte[] bytes = output == null ? new byte[0] : output.getBytes(StandardCharsets.UTF_8);
@@ -396,6 +413,18 @@ public class InvokeMcpServer extends AbstractProcessor {
         session.transfer(result, isError ? TOOL_ERROR : SUCCESS);
         if (input != null) {
             session.transfer(input, ORIGINAL);
+        }
+    }
+
+    private static boolean isJson(final String text) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        try {
+            JSON_MAPPER.readTree(text);
+            return true;
+        } catch (final JacksonException e) {
+            return false;
         }
     }
 

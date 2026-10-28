@@ -243,7 +243,36 @@ class InvokeMcpServerTest {
 
         runner.run();
 
-        runner.getFlowFilesForRelationship(InvokeMcpServer.SUCCESS).get(0).assertContentEquals("{\"price\":2}");
+        final MockFlowFile out = runner.getFlowFilesForRelationship(InvokeMcpServer.SUCCESS).get(0);
+        out.assertContentEquals("{\"price\":2}");
+        out.assertAttributeEquals("mime.type", "application/json");
+    }
+
+    @Test
+    void structuredContentFallbackToNonJsonTextIsLabelledPlainText() {
+        // e.g. a docs server returning markdown with no outputSchema
+        fake.nextResult = new McpCallResult("{\"full\":true}", "# Title\n\nSome markdown", false);
+        runner.setProperty(InvokeMcpServer.TOOL_NAME, "read_docs");
+        runner.setProperty(InvokeMcpServer.OUTPUT_CONTENT, InvokeMcpServer.OutputContent.STRUCTURED_CONTENT);
+        runner.enqueue("{}");
+
+        runner.run();
+
+        final MockFlowFile out = runner.getFlowFilesForRelationship(InvokeMcpServer.SUCCESS).get(0);
+        out.assertContentEquals("# Title\n\nSome markdown");
+        out.assertAttributeEquals("mime.type", "text/plain");
+    }
+
+    @Test
+    void structuredContentFallbackWithTrailingGarbageIsNotJson() {
+        fake.nextResult = new McpCallResult("{\"full\":true}", "{\"price\":2} and more", false);
+        runner.setProperty(InvokeMcpServer.TOOL_NAME, "search");
+        runner.setProperty(InvokeMcpServer.OUTPUT_CONTENT, InvokeMcpServer.OutputContent.STRUCTURED_CONTENT);
+        runner.enqueue("{}");
+
+        runner.run();
+
+        runner.getFlowFilesForRelationship(InvokeMcpServer.SUCCESS).get(0).assertAttributeEquals("mime.type", "text/plain");
     }
 
     @Test
