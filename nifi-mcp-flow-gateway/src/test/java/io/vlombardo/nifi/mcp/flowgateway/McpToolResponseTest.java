@@ -23,7 +23,7 @@ class McpToolResponseTest {
 
         final AtomicInteger completeCalls = new AtomicInteger();
         String lastCorrelationId;
-        String lastOriginNode;
+        boolean pendingLocally = true;
         String lastResponseJson;
         boolean lastIsError;
         boolean lastStructuredContent;
@@ -45,19 +45,19 @@ class McpToolResponseTest {
         }
 
         @Override
-        public String localNodeAddress() {
-            throw new UnsupportedOperationException("not exercised by McpToolResponse");
+        public String localNodeIdentifier() {
+            return "node-b";
         }
 
         @Override
-        public void completeInvocation(final String correlationId, final String originNode, final String responseJson,
-                                        final boolean isError, final boolean structuredContent) {
+        public boolean completeInvocation(final String correlationId, final String responseJson,
+                                          final boolean isError, final boolean structuredContent) {
             completeCalls.incrementAndGet();
             lastCorrelationId = correlationId;
-            lastOriginNode = originNode;
             lastResponseJson = responseJson;
             lastIsError = isError;
             lastStructuredContent = structuredContent;
+            return pendingLocally;
         }
     }
 
@@ -101,14 +101,29 @@ class McpToolResponseTest {
     }
 
     @Test
-    void originNodeAttributeIsForwardedToCompleteInvocation() {
-        runner.enqueue("{\"result\":\"hi\"}", Map.of(
-                McpAttributes.CORRELATION_ID, "corr-4",
-                McpAttributes.ORIGIN_NODE, "nifi-node1"));
+    void invocationNotPendingOnThisNodeRoutesToFailure() {
+        // Timed out already, or the FlowFile was load-balanced away from the node holding the call.
+        fakeService.pendingLocally = false;
+        runner.enqueue("{\"result\":\"hi\"}", Map.of(McpAttributes.CORRELATION_ID, "corr-4"));
 
         runner.run();
 
-        assertEquals("nifi-node1", fakeService.lastOriginNode);
+        assertEquals(1, fakeService.completeCalls.get());
+        runner.assertAllFlowFilesTransferred(McpToolResponse.FAILURE, 1);
+    }
+
+    @Test
+    void invocationReceivedByAnotherNodeRoutesToFailure() {
+        fakeService.pendingLocally = false;
+        runner.enqueue("{\"result\":\"hi\"}", Map.of(
+                McpAttributes.CORRELATION_ID, "corr-5",
+                McpAttributes.ORIGIN_NODE, "node-a"));
+
+        runner.run();
+
+        runner.assertAllFlowFilesTransferred(McpToolResponse.FAILURE, 1);
+        assertTrue(runner.getLogger().getWarnMessages().stream()
+                .anyMatch(m -> m.getMsg().contains("node-a") && m.getMsg().contains("node-b")));
     }
 
     @Test

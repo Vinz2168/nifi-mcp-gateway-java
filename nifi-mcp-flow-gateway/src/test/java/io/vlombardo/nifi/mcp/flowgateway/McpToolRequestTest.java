@@ -52,13 +52,13 @@ class McpToolRequestTest {
         }
 
         @Override
-        public String localNodeAddress() {
+        public String localNodeIdentifier() {
             return "test-node";
         }
 
         @Override
-        public void completeInvocation(final String correlationId, final String originNode, final String responseJson,
-                                        final boolean isError, final boolean structuredContent) {
+        public boolean completeInvocation(final String correlationId, final String responseJson,
+                                          final boolean isError, final boolean structuredContent) {
             throw new UnsupportedOperationException("not exercised by McpToolRequest");
         }
     }

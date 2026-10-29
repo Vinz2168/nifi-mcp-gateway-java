@@ -22,10 +22,9 @@ final class McpAttributes {
     static final String TOOL_NAME = "mcp.tool.name";
 
     /**
-     * The node that emitted this invocation, as reported by {@link McpServerService#localNodeAddress}
-     * at the time {@link McpToolRequest} wrote this FlowFile - read back by {@link McpToolResponse}
-     * and passed to {@link McpServerService#completeInvocation} so a completion on a different
-     * cluster node knows where to send the result.
+     * The cluster node that received the MCP call, as reported by
+     * {@link McpServerService#localNodeIdentifier} - absent when NiFi is not clustered. Only that
+     * node can complete the invocation.
      */
     static final String ORIGIN_NODE = "mcp.origin.node";
 

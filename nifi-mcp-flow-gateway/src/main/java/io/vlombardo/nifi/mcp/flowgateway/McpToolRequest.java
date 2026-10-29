@@ -182,14 +182,17 @@ public class McpToolRequest extends AbstractProcessor {
             // FlowFile, fail it immediately rather than leaving the MCP caller to time out with
             // no useful error.
             session.remove(flowFile);
-            serverService.completeInvocation(invocation.correlationId(), serverService.localNodeAddress(),
+            serverService.completeInvocation(invocation.correlationId(),
                     "{\"error\":\"" + describeError(e) + "\"}", true, false);
             throw new ProcessException("Failed to materialize MCP invocation as a FlowFile", e);
         }
 
         flowFile = session.putAttribute(flowFile, McpAttributes.CORRELATION_ID, invocation.correlationId());
         flowFile = session.putAttribute(flowFile, McpAttributes.TOOL_NAME, invocation.toolName());
-        flowFile = session.putAttribute(flowFile, McpAttributes.ORIGIN_NODE, serverService.localNodeAddress());
+        final String originNode = serverService.localNodeIdentifier();
+        if (originNode != null) {
+            flowFile = session.putAttribute(flowFile, McpAttributes.ORIGIN_NODE, originNode);
+        }
         session.transfer(flowFile, SUCCESS);
         session.getProvenanceReporter().receive(flowFile, "mcp-tool://" + toolName);
     }

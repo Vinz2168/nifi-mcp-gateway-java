@@ -9,9 +9,9 @@ root `pom.xml`'s pinned dependency versions (mcp-core, Jetty 12/EE11, Jackson).
 Three components, all in this one NAR:
 
 - **`StandardMcpServerService`** (Controller Service) - embeds Jetty + an MCP server
-  (`McpSyncServer`, Streamable HTTP) and the request/response correlation bookkeeping. One
-  instance = one bind address/port = one MCP server. Single-node by default, with optional
-  multi-node cluster support (see "Optional cluster mode" below).
+  (`McpStatelessSyncServer`, Streamable HTTP without sessions) and the request/response
+  correlation bookkeeping. One instance = one bind address/port = one MCP server. Works on a
+  cluster as long as the response is handled on the same node (see "Clustering" below).
 - **`McpToolRequest`** (Processor) - registers one MCP tool on the configured
   `StandardMcpServerService` and, on every `onTrigger`, polls for the next invocation of that
   tool. Emits one FlowFile per invocation on `success`: content is the tool call's arguments as a
@@ -137,80 +137,49 @@ Tools tab, select `echo`, call it with `{"text": "hi"}`, and confirm:
 
 ### Option B - raw curl
 
-Streamable HTTP needs an `initialize` handshake first, and the server hands back a session id
-that every following request must repeat as a header. Capture it from the response headers:
+The endpoint is stateless: no `initialize` handshake and no `Mcp-Session-Id` are needed, every
+request is a self-contained POST.
 
 ```sh
-# 1. Initialize - grab the Mcp-Session-Id response header.
-curl -sD - http://127.0.0.1:8979/mcp \
-  -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}' \
-  | tee /tmp/mcp-init.out
-SESSION_ID=$(grep -i '^mcp-session-id:' /tmp/mcp-init.out | tr -d '\r' | cut -d' ' -f2)
-
-# 2. Required notification before any other call, per the MCP handshake.
+# List the tools.
 curl -s http://127.0.0.1:8979/mcp \
   -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
-  -H "Mcp-Session-Id: $SESSION_ID" \
-  -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 
-# 3. Call the tool.
+# Call the tool.
 curl -s http://127.0.0.1:8979/mcp \
   -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
-  -H "Mcp-Session-Id: $SESSION_ID" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}'
 ```
 
-The response to step 3 (whether returned as a single JSON body or as one `data:` line of an SSE
-stream, depending on how the SDK's transport decides to answer that particular request) should
-contain a `CallToolResult` with `"text":"hi"` and no `"isError":true`. If it times out instead,
+(Clients that do send `initialize` first, like the Inspector, work too - the server answers it,
+it just doesn't keep any state from it.)
+
+The response to `tools/call` should contain a `CallToolResult` with `"text":"hi"` and no `"isError":true`. If it times out instead,
 check that `McpToolResponse` is actually running and connected downstream of `McpToolRequest`.
 
 ## Known limitations
 
-- **Single-node by default.** `StandardMcpServerService` embeds both the MCP server and the
-  request/response correlation bookkeeping (`McpInvocationRegistry`) in one JVM. On a multi-node
-  NiFi cluster, only whichever node received a given `tools/call` can complete it - a client
-  connecting to a different node has no way to reach the invocation. See "Optional cluster mode"
-  below for the opt-in fix, and its own remaining limits.
 - Tool names must be unique across every `McpToolRequest` sharing one `StandardMcpServerService` -
   registration fails `onScheduled` otherwise, by design (two processors silently fighting over one
   tool name is a flow bug, not a runtime condition to paper over).
 
-## Optional cluster mode
+## Clustering
 
-`StandardMcpServerService`'s **Internal SSL Context Service** property closes the single-node gap
-above for the case that actually causes it in practice: a connection between `McpToolRequest` and
-`McpToolResponse` (or anywhere downstream) with a **Load Balance Strategy** other than "Do not
-load balance", so the FlowFile carrying one invocation can finish its flow on a different cluster
-node than the one that received the original `tools/call`.
+**Any node can accept a call.** The MCP endpoint is stateless (the SDK's
+`HttpServletStatelessServerTransport`): there is no session to keep, so every `tools/call` is an
+independent HTTP POST. Put a load balancer in front of the nodes' MCP port without sticky sessions;
+each node runs its own copy of `StandardMcpServerService` and its own `McpToolRequest`, so every
+node serves the same tools.
 
-**What it does.** Every invocation's FlowFile carries an `mcp.origin.node` attribute -
-`McpToolRequest` stamps it with **This Node's Address** (defaults to `${hostname()}`) when it
-emits the FlowFile. When `completeInvocation` finds nothing pending in this node's own
-`McpInvocationRegistry`, it pushes the result directly to that origin node instead: a second Jetty
-connector, opened only when Internal SSL Context Service is set, listens on **Internal Completion
-Port** and requires a client certificate trusted by the same service's truststore for every
-request. No shared cache, no polling - the origin node's `tools/call` handler just blocks on its
-local future exactly as it always did, and the push completes that same future directly when it
-arrives. Leaving the property unset keeps the service byte-for-byte identical to before this
-existed: one Jetty connector, a single blocking `future.get(timeout)`.
+**The response must be handled on the node that received the call.** The pending call and its open
+HTTP connection live in that node's JVM, so the FlowFile must reach `McpToolResponse` on the same
+node: keep every connection between `McpToolRequest` and `McpToolResponse` at Load Balance Strategy
+"Do not load balance" (the default). This is the same constraint `HandleHttpRequest`/
+`HandleHttpResponse` have with `StandardHttpContextMap`.
 
-**What it does not do.** It does not make the public MCP endpoint itself reachable from every node
-- whichever node accepted the client's HTTP/SSE connection is still the only one that can write a
-response onto it (the same constraint `HandleHttpRequest`/`HandleHttpResponse` have with their own
-`HttpContextMap`). This only lets *other* nodes hand their result back to that node instead of the
-call timing out.
-
-**Wiring it up.**
-
-1. Configure an **`SSLContextService`** (e.g. `StandardRestrictedSSLContextService`) on every node,
-   pointed at the same keystore/truststore already securing this NiFi cluster's own inter-node
-   traffic - that reuse is what restricts the internal endpoint to other cluster nodes rather than
-   anyone who can reach the port.
-2. On `StandardMcpServerService`, set **Internal SSL Context Service** to that service, and
-   **Internal Completion Port** (default `8980`) to the same port number on every node - a node
-   pushes to another node's address on this same port, so it can't differ node to node. Leave
-   **This Node's Address** at its default (`${hostname()}`) unless the JVM's own hostname isn't
-   what other nodes would use to reach it.
+On a cluster `McpToolRequest` also writes `mcp.origin.node`: the receiving node's address as the
+cluster knows it (`NodeTypeProvider#getCurrentNode`), so it travels with the FlowFile wherever it
+goes. If a FlowFile reaches `McpToolResponse` with no matching pending call, it is routed to
+`failure`. The warning says whether it landed on a node other than `mcp.origin.node`, or the call
+simply timed out. The MCP client gets a timeout error once **Invocation Timeout** expires.

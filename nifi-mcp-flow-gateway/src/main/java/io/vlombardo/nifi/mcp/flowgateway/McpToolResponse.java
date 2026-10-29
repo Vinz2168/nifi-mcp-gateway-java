@@ -43,8 +43,9 @@ import java.util.Set;
 @Tags({"mcp", "model context protocol", "ai", "agent", "flow-tool"})
 @CapabilityDescription("Completes an MCP tool invocation started by a matching McpToolRequest: reads the "
         + "FlowFile's content as the response and its correlation id attribute to identify which pending "
-        + "MCP call to unblock, then calls back into the configured MCP Server Service. FlowFiles missing "
-        + "the correlation id attribute are routed to failure instead of completing any invocation.")
+        + "MCP call to unblock, then calls back into the configured MCP Server Service. Must run on the same cluster "
+        + "node as the McpToolRequest that started the invocation, so connections between the two must not "
+        + "be load-balanced. FlowFiles that cannot be matched to a pending invocation are routed to failure.")
 public class McpToolResponse extends AbstractProcessor {
 
     public static final PropertyDescriptor MCP_SERVER_SERVICE = new PropertyDescriptor.Builder()
@@ -100,8 +101,9 @@ public class McpToolResponse extends AbstractProcessor {
 
     public static final Relationship FAILURE = new Relationship.Builder()
             .name("failure")
-            .description("Routed here when the correlation id attribute is missing or empty - the FlowFile "
-                    + "cannot be matched to any pending MCP invocation, so completeInvocation is never called.")
+            .description("Routed here when the correlation id attribute is missing or empty, or when no "
+                    + "invocation with that id is pending on this node - it already timed out, or the FlowFile "
+                    + "was load-balanced away from the node that received the MCP call.")
             .build();
 
     private static final List<PropertyDescriptor> PROPERTY_DESCRIPTORS =
@@ -147,7 +149,6 @@ public class McpToolResponse extends AbstractProcessor {
             return;
         }
 
-        final String originNode = flowFile.getAttribute(McpAttributes.ORIGIN_NODE);
         final String responseJson;
         try (InputStream in = session.read(flowFile)) {
             responseJson = new String(in.readAllBytes(), StandardCharsets.UTF_8);
@@ -156,13 +157,29 @@ public class McpToolResponse extends AbstractProcessor {
             // path: tell the still-blocked MCP caller rather than leaving it to time out, then
             // surface the failure on the processor too since this is a genuine I/O problem, not
             // an expected flow-design condition like a missing attribute.
-            serverService.completeInvocation(correlationId, originNode, "{\"error\":\"" + describeError(e) + "\"}", true, false);
+            serverService.completeInvocation(correlationId, "{\"error\":\"" + describeError(e) + "\"}", true, false);
             throw new ProcessException("Failed to read MCP response FlowFile content", e);
         }
 
         final boolean isError = Boolean.parseBoolean(flowFile.getAttribute(isErrorAttributeName));
 
-        serverService.completeInvocation(correlationId, originNode, responseJson, isError, structuredContent);
+        if (!serverService.completeInvocation(correlationId, responseJson, isError, structuredContent)) {
+            // Same outcome as HandleHttpResponse with no matching HTTP context: the MCP caller
+            // already timed out, or the FlowFile reached a different cluster node than the one
+            // holding the call (a load-balanced connection upstream of this processor).
+            final String originNode = flowFile.getAttribute(McpAttributes.ORIGIN_NODE);
+            final String localNode = serverService.localNodeIdentifier();
+            if (originNode != null && localNode != null && !originNode.equals(localNode)) {
+                getLogger().warn("MCP invocation {} was received by node {} but its FlowFile reached node {} - "
+                        + "connections between McpToolRequest and McpToolResponse must not be load-balanced; "
+                        + "routing {} to failure", new Object[]{correlationId, originNode, localNode, flowFile});
+            } else {
+                getLogger().warn("No pending MCP invocation for correlation id {} - it may have timed out; "
+                        + "routing {} to failure", new Object[]{correlationId, flowFile});
+            }
+            session.transfer(flowFile, FAILURE);
+            return;
+        }
         session.transfer(flowFile, SUCCESS);
         session.getProvenanceReporter().send(flowFile, "mcp-tool-response://" + correlationId, true);
     }

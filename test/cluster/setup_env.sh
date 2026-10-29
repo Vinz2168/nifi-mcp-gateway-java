@@ -1,9 +1,9 @@
 #!/bin/bash
-# Brings up the 2-node NiFi cluster (docker-compose.yml), wires an echo tool with a
-# round-robin-load-balanced connection between McpToolRequest and McpToolResponse, and the
-# optional cross-node push (an SSLContextService per node, reusing the same keystore/truststore
-# each container's own NiFi HTTPS already uses) that lets StandardMcpServerService hand a result
-# back to whichever node actually received the tools/call. Idempotent-ish: safe to re-run after
+# Brings up the 2-node NiFi cluster (docker-compose.yml) and wires an echo tool:
+# McpToolRequest -> McpToolResponse over a connection that is NOT load-balanced (the supported
+# setup, see nifi-mcp-flow-gateway/README.md "Clustering"), with McpToolResponse's failure routed
+# to a funnel so run_cluster_test.sh can count unmatched responses. Component ids are written to
+# /tmp/nifi-mcp-cluster-ids.env for run_cluster_test.sh. Idempotent-ish: safe to re-run after
 # `docker compose down -v` and rebuilding the NAR; NOT safe to re-run against an
 # already-provisioned cluster (component ids below are fixed to keep this script simple -
 # `docker compose down -v` first).
@@ -89,15 +89,9 @@ grant "/data/process-groups/$ROOT_PG" read
 grant "/data/process-groups/$ROOT_PG" write
 grant "/provenance" read
 
-echo "Creating StandardRestrictedSSLContextService (one per node, each mounted to that node's own"
-echo "keystore at the same in-container path - see docker-compose.yml's local-node-keystore.p12 mount)..."
-SSL_SVC_ID=$(CURL -X POST -H "Content-Type: application/json" \
-  -d '{"revision":{"version":0},"component":{"type":"org.apache.nifi.ssl.StandardRestrictedSSLContextService","bundle":{"group":"org.apache.nifi","artifact":"nifi-ssl-context-service-nar","version":"2.9.0"},"name":"mcp-internal-tls","properties":{"Keystore Filename":"/opt/local-certs/node-keystore.p12","Keystore Password":"changeit123","Keystore Type":"PKCS12","Truststore Filename":"/opt/certs/truststore.p12","Truststore Password":"changeit123","Truststore Type":"PKCS12"}}}' \
-  "https://nifi-node1:8443/nifi-api/process-groups/$ROOT_PG/controller-services" | python3 -c "import json,sys;print(json.load(sys.stdin)['id'])")
-
-echo "Creating StandardMcpServerService (Internal SSL Context Service -> mcp-internal-tls)..."
+echo "Creating StandardMcpServerService..."
 MCP_SERVICE_ID=$(CURL -X POST -H "Content-Type: application/json" \
-  -d "{\"revision\":{\"version\":0},\"component\":{\"type\":\"io.vlombardo.nifi.mcp.flowgateway.StandardMcpServerService\",\"bundle\":{\"group\":\"io.vlombardo.nifi.mcp\",\"artifact\":\"nifi-mcp-flow-gateway-nar\",\"version\":\"0.1.0-SNAPSHOT\"},\"name\":\"mcp-server-service\",\"properties\":{\"mcp-bind-address\":\"0.0.0.0\",\"mcp-http-port\":\"8979\",\"internal-ssl-context-service\":\"$SSL_SVC_ID\",\"internal-completion-port\":\"8980\"}}}" \
+  -d "{\"revision\":{\"version\":0},\"component\":{\"type\":\"io.vlombardo.nifi.mcp.flowgateway.StandardMcpServerService\",\"bundle\":{\"group\":\"io.vlombardo.nifi.mcp\",\"artifact\":\"nifi-mcp-flow-gateway-nar\",\"version\":\"0.1.0-SNAPSHOT\"},\"name\":\"mcp-server-service\",\"properties\":{\"mcp-bind-address\":\"0.0.0.0\",\"mcp-http-port\":\"8979\",\"invocation-timeout-millis\":\"5000\"}}}" \
   "https://nifi-node1:8443/nifi-api/process-groups/$ROOT_PG/controller-services" | python3 -c "import json,sys;print(json.load(sys.stdin)['id'])")
 
 enable() {
@@ -106,7 +100,6 @@ enable() {
   CURL -X PUT -H "Content-Type: application/json" -d "{\"revision\":{\"version\":$ver},\"state\":\"ENABLED\"}" \
     "https://nifi-node1:8443/nifi-api/controller-services/$id/run-status" -o /dev/null -w "  enable $id: %{http_code}\n"
 }
-enable "$SSL_SVC_ID"; sleep 2
 enable "$MCP_SERVICE_ID"; sleep 2
 
 echo "Creating McpToolRequest (tool: echo)..."
@@ -116,13 +109,32 @@ REQ_ID=$(CURL -X POST -H "Content-Type: application/json" \
 
 echo "Creating McpToolResponse..."
 RESP_ID=$(CURL -X POST -H "Content-Type: application/json" \
-  -d "{\"revision\":{\"version\":0},\"component\":{\"type\":\"io.vlombardo.nifi.mcp.flowgateway.McpToolResponse\",\"bundle\":{\"group\":\"io.vlombardo.nifi.mcp\",\"artifact\":\"nifi-mcp-flow-gateway-nar\",\"version\":\"0.1.0-SNAPSHOT\"},\"name\":\"echo-response\",\"position\":{\"x\":400,\"y\":0},\"config\":{\"properties\":{\"mcp-server-service\":\"$MCP_SERVICE_ID\"},\"autoTerminatedRelationships\":[\"success\",\"failure\"]}}}" \
+  -d "{\"revision\":{\"version\":0},\"component\":{\"type\":\"io.vlombardo.nifi.mcp.flowgateway.McpToolResponse\",\"bundle\":{\"group\":\"io.vlombardo.nifi.mcp\",\"artifact\":\"nifi-mcp-flow-gateway-nar\",\"version\":\"0.1.0-SNAPSHOT\"},\"name\":\"echo-response\",\"position\":{\"x\":400,\"y\":0},\"config\":{\"properties\":{\"mcp-server-service\":\"$MCP_SERVICE_ID\"},\"autoTerminatedRelationships\":[\"success\"]}}}" \
   "https://nifi-node1:8443/nifi-api/process-groups/$ROOT_PG/processors" | python3 -c "import json,sys;print(json.load(sys.stdin)['id'])")
 
-echo "Connecting echo-request(success) -> echo-response, Load Balance Strategy = ROUND_ROBIN..."
-CURL -X POST -H "Content-Type: application/json" \
-  -d "{\"revision\":{\"version\":0},\"component\":{\"source\":{\"id\":\"$REQ_ID\",\"groupId\":\"$ROOT_PG\",\"type\":\"PROCESSOR\"},\"destination\":{\"id\":\"$RESP_ID\",\"groupId\":\"$ROOT_PG\",\"type\":\"PROCESSOR\"},\"selectedRelationships\":[\"success\"],\"loadBalanceStrategy\":\"ROUND_ROBIN\",\"loadBalanceCompression\":\"DO_NOT_COMPRESS\"}}" \
-  "https://nifi-node1:8443/nifi-api/process-groups/$ROOT_PG/connections" -o /dev/null -w "STATUS=%{http_code}\n"
+connect() {
+  local src="$1" srcType="$2" dst="$3" dstType="$4" rel="$5"
+  CURL -X POST -H "Content-Type: application/json" \
+    -d "{\"revision\":{\"version\":0},\"component\":{\"source\":{\"id\":\"$src\",\"groupId\":\"$ROOT_PG\",\"type\":\"$srcType\"},\"destination\":{\"id\":\"$dst\",\"groupId\":\"$ROOT_PG\",\"type\":\"$dstType\"},\"selectedRelationships\":[$rel],\"loadBalanceStrategy\":\"DO_NOT_LOAD_BALANCE\"}}" \
+    "https://nifi-node1:8443/nifi-api/process-groups/$ROOT_PG/connections" | python3 -c "import json,sys;print(json.load(sys.stdin)['id'])"
+}
+
+echo "Connecting echo-request(success) -> echo-response, not load-balanced..."
+REQ_CONN_ID=$(connect "$REQ_ID" PROCESSOR "$RESP_ID" PROCESSOR '"success"')
+
+echo "Connecting echo-response(failure) -> funnel..."
+FUNNEL_ID=$(CURL -X POST -H "Content-Type: application/json" \
+  -d '{"revision":{"version":0},"component":{"position":{"x":800,"y":0}}}' \
+  "https://nifi-node1:8443/nifi-api/process-groups/$ROOT_PG/funnels" | python3 -c "import json,sys;print(json.load(sys.stdin)['id'])")
+FAILURE_CONN_ID=$(connect "$RESP_ID" PROCESSOR "$FUNNEL_ID" FUNNEL '"failure"')
+
+cat > /tmp/nifi-mcp-cluster-ids.env <<IDS
+ROOT_PG=$ROOT_PG
+REQ_ID=$REQ_ID
+RESP_ID=$RESP_ID
+REQ_CONN_ID=$REQ_CONN_ID
+FAILURE_CONN_ID=$FAILURE_CONN_ID
+IDS
 
 start() {
   local id="$1"
@@ -136,24 +148,9 @@ start "$RESP_ID"
 cat <<EOF
 
 Environment ready.
-  MCP endpoint (reachable from inside the compose network): http://nifi-node1:8979/mcp
+  MCP endpoints (stateless, no session): http://localhost:18979/mcp (node1), http://localhost:18980/mcp (node2)
   REST API: https://localhost:18453/nifi-api (node1) / https://localhost:18454/nifi-api (node2)
   mTLS identity: $CERTS/client.{crt,key}, CA $CERTS/ca.crt
 
-Smoke test (round-robin will route roughly half the calls to node2; with Internal SSL Context
-Service wired as above they should all still succeed - see ../nifi-mcp-flow-gateway/README.md
-"Optional cluster mode" for what happens if you disable it):
-
-  docker run --rm -i --network nifi-mcp-cluster-test_default curlimages/curl:latest sh -c '
-    curl -sD /tmp/h.txt http://nifi-node1:8979/mcp -H "Content-Type: application/json" \\
-      -H "Accept: application/json, text/event-stream" \\
-      -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"curl\",\"version\":\"0\"}}}" >/dev/null
-    SID=\$(grep -i "^mcp-session-id:" /tmp/h.txt | tr -d "\r" | cut -d" " -f2)
-    curl -s http://nifi-node1:8979/mcp -H "Content-Type: application/json" \\
-      -H "Accept: application/json, text/event-stream" -H "Mcp-Session-Id: \$SID" \\
-      -d "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}" >/dev/null
-    curl -s http://nifi-node1:8979/mcp -H "Content-Type: application/json" \\
-      -H "Accept: application/json, text/event-stream" -H "Mcp-Session-Id: \$SID" \\
-      -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"}}}"
-  '
+Next: bash run_cluster_test.sh
 EOF

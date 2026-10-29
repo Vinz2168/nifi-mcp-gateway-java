@@ -9,11 +9,17 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.net.ServerSocket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -23,18 +29,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p>Uses {@link McpToolRequest} only as a throwaway host processor for
  * {@link TestRunner#addControllerService} - it is never scheduled or triggered here.
- *
- * <p>The cross-node push path (an {@code Internal SSL Context Service} actually configured, a
- * second node's {@code InternalCompletionServlet} really receiving the push over mTLS) needs a
- * real certificate pair and is exercised by the live 2-node cluster test
- * ({@code test/cluster/}), not here - what's covered below is the decision logic
- * ({@link StandardMcpServerService#completeInvocation}'s local-first behavior, and that it
- * degrades to a no-op rather than throwing when no push capability is configured).
  */
 class StandardMcpServerServiceTest {
 
     private TestRunner runner;
     private StandardMcpServerService service;
+    private int port;
 
     @BeforeEach
     void setUp() throws InitializationException, IOException {
@@ -45,11 +45,10 @@ class StandardMcpServerServiceTest {
         // Bind address/timeout are left at their defaults; only the port is overridden to an
         // ephemeral one so this test never flakes on "address already in use" against whatever
         // is running on the project's documented default (8979) on the machine running it.
-        final int freePort;
         try (ServerSocket probe = new ServerSocket(0)) {
-            freePort = probe.getLocalPort();
+            port = probe.getLocalPort();
         }
-        runner.setProperty(service, StandardMcpServerService.MCP_HTTP_PORT, String.valueOf(freePort));
+        runner.setProperty(service, StandardMcpServerService.MCP_HTTP_PORT, String.valueOf(port));
     }
 
     @AfterEach
@@ -85,17 +84,8 @@ class StandardMcpServerServiceTest {
     }
 
     @Test
-    void localNodeAddressReflectsTheConfiguredValue() {
-        runner.setProperty(service, StandardMcpServerService.THIS_NODE_ADDRESS, "nifi-node1");
-        runner.enableControllerService(service);
-
-        assertEquals("nifi-node1", service.localNodeAddress());
-    }
-
-    @Test
-    void completeInvocationOnALocallyPendingInvocationCompletesItRegardlessOfOriginNode()
+    void completeInvocationOnALocallyPendingInvocationUnblocksTheCaller()
             throws McpToolRegistrationException, InterruptedException {
-        // No Internal SSL Context Service configured - this only exercises the local-first path.
         runner.enableControllerService(service);
         service.registerTool("echo", "Echoes its input back", "{\"type\":\"object\"}", null);
 
@@ -104,21 +94,71 @@ class StandardMcpServerServiceTest {
         final McpToolInvocation invocation = service.pollInvocation("echo", 1000);
         assertTrue(invocation != null, "handleToolCall should have enqueued an invocation for the caller to pick up");
 
-        // "some-other-node" would be wrong if this were actually consulted - proves the local
-        // registry lookup wins before any address comparison would even matter.
-        service.completeInvocation(invocation.correlationId(), "some-other-node", "{\"text\":\"hi\"}", false, false);
+        assertTrue(service.completeInvocation(invocation.correlationId(), "{\"text\":\"hi\"}", false, false));
         caller.join(2000);
 
-        assertFalse(caller.isAlive(), "handleToolCall should have returned once completeInvocation resolved it locally");
+        assertFalse(caller.isAlive(), "handleToolCall should have returned once completeInvocation resolved it");
     }
 
     @Test
-    void completeInvocationWithNoLocalPendingInvocationAndNoPushCapabilityConfiguredIsAHarmlessNoOp() {
-        // Default config: no Internal SSL Context Service, so there is no way to push anywhere -
-        // completeInvocation must not throw just because nothing was pending locally.
+    void localNodeIdentifierIsNullWhenNotClustered() {
         runner.enableControllerService(service);
 
-        assertDoesNotThrow(() -> service.completeInvocation(
-                "no-such-correlation-id", "some-other-node", "{\"text\":\"hi\"}", false, false));
+        assertNull(service.localNodeIdentifier());
+    }
+
+    @Test
+    void completeInvocationWithNoPendingInvocationReturnsFalse() {
+        runner.enableControllerService(service);
+
+        assertFalse(service.completeInvocation("no-such-correlation-id", "{\"text\":\"hi\"}", false, false));
+    }
+
+    /**
+     * The endpoint is stateless: a client can call tools/list and tools/call as independent POSTs,
+     * without an initialize handshake or an Mcp-Session-Id header - which is what lets any cluster
+     * node behind a load balancer accept any call.
+     */
+    @Test
+    void toolsListAndToolsCallWorkWithoutInitializeOrSessionId() throws Exception {
+        runner.enableControllerService(service);
+        service.registerTool("echo", "Echoes its input back", "{\"type\":\"object\"}", null);
+
+        final Thread flow = new Thread(() -> {
+            try {
+                final McpToolInvocation invocation = service.pollInvocation("echo", 5000);
+                if (invocation != null) {
+                    service.completeInvocation(invocation.correlationId(), "{\"echoed\":\"hi\"}", false, false);
+                }
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        flow.start();
+
+        try (HttpClient client = HttpClient.newHttpClient()) {
+            final HttpResponse<String> list = post(client,
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
+            assertEquals(200, list.statusCode(), list.body());
+            assertTrue(list.body().contains("\"echo\""), list.body());
+            assertTrue(list.headers().firstValue("Mcp-Session-Id").isEmpty());
+
+            final HttpResponse<String> call = post(client, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\","
+                    + "\"params\":{\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"}}}");
+            assertEquals(200, call.statusCode(), call.body());
+            assertTrue(call.body().contains("echoed"), call.body());
+        }
+        flow.join(2000);
+        service.deregisterTool("echo");
+    }
+
+    private HttpResponse<String> post(final HttpClient client, final String body) throws IOException, InterruptedException {
+        final HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/mcp"))
+                .timeout(Duration.ofSeconds(10))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .POST(HttpRequest.BodyPublishers.ofString(body))
+                .build();
+        return client.send(request, HttpResponse.BodyHandlers.ofString());
     }
 }

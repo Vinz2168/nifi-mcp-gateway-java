@@ -1,19 +1,14 @@
 package io.vlombardo.nifi.mcp.flowgateway;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.modelcontextprotocol.json.McpJsonMapper;
 import io.modelcontextprotocol.json.jackson3.JacksonMcpJsonMapper;
 import io.modelcontextprotocol.server.McpServer;
-import io.modelcontextprotocol.server.McpServerFeatures.SyncToolSpecification;
-import io.modelcontextprotocol.server.McpSyncServer;
-import io.modelcontextprotocol.server.transport.HttpServletStreamableServerTransportProvider;
+import io.modelcontextprotocol.server.McpStatelessServerFeatures.SyncToolSpecification;
+import io.modelcontextprotocol.server.McpStatelessSyncServer;
+import io.modelcontextprotocol.server.transport.HttpServletStatelessServerTransport;
 import io.modelcontextprotocol.spec.McpSchema.CallToolResult;
 import io.modelcontextprotocol.spec.McpSchema.ServerCapabilities;
 import io.modelcontextprotocol.spec.McpSchema.Tool;
-import jakarta.servlet.http.HttpServlet;
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
 import org.apache.nifi.annotation.documentation.CapabilityDescription;
 import org.apache.nifi.annotation.documentation.Tags;
 import org.apache.nifi.annotation.lifecycle.OnDisabled;
@@ -21,23 +16,12 @@ import org.apache.nifi.annotation.lifecycle.OnEnabled;
 import org.apache.nifi.components.PropertyDescriptor;
 import org.apache.nifi.controller.AbstractControllerService;
 import org.apache.nifi.controller.ConfigurationContext;
-import org.apache.nifi.expression.ExpressionLanguageScope;
 import org.apache.nifi.processor.util.StandardValidators;
-import org.apache.nifi.ssl.SSLContextProvider;
 import org.eclipse.jetty.ee11.servlet.ServletContextHandler;
 import org.eclipse.jetty.ee11.servlet.ServletHolder;
 import org.eclipse.jetty.server.Server;
 import org.eclipse.jetty.server.ServerConnector;
-import org.eclipse.jetty.server.handler.ContextHandlerCollection;
-import org.eclipse.jetty.util.ssl.SslContextFactory;
 
-import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeoutException;
@@ -54,31 +38,27 @@ import java.util.concurrent.TimeoutException;
  * {@code identifiesControllerService} - the reason this is a Controller Service and not a
  * ReportingTask in the first place.
  *
- * <p>Tools are added/removed from the live {@code McpSyncServer} dynamically as
+ * <p>Tools are added/removed from the live {@code McpStatelessSyncServer} dynamically as
  * {@code McpToolRequest} instances start/stop - there is no static tool list built once at
  * startup; "what tools exist" is simply "which {@code McpToolRequest} processors are currently
  * running".
  *
- * <p><b>Optional cluster mode.</b> On a NiFi cluster, only the node that received a given
- * {@code tools/call} can complete it locally, because only that node holds the open MCP
- * connection and the pending {@code CompletableFuture} - see {@link McpInvocationRegistry}'s
- * Javadoc. Setting {@link #INTERNAL_SSL_CONTEXT_SERVICE} closes that gap: {@link McpToolRequest}
- * stamps the emitting node's own address (see {@link #localNodeAddress}) onto every invocation's
- * FlowFile, and if {@link #completeInvocation} finds nothing pending locally for a given
- * correlation id, it pushes the result directly to that node's own copy of this service over a
- * second, mutually-authenticated Jetty connector - no shared cache, no polling. It does not, and
- * cannot, make the public MCP endpoint itself reachable from every node - whichever node accepted
- * the client's connection is still the only one that can write the response onto it; this only
- * gets the result to that node instead of the call timing out. Leaving the property unset keeps
- * this service's behavior exactly as it was before cluster support existed: one Jetty connector,
- * a single blocking {@code future.get(timeout)}, no second port opened.
+ * <p><b>Clustering.</b> The MCP endpoint is stateless ({@link HttpServletStatelessServerTransport}):
+ * there is no {@code initialize} handshake to remember and no {@code Mcp-Session-Id}, so every
+ * {@code tools/call} is a self-contained HTTP POST that any node can accept - a load balancer in
+ * front of the cluster needs no sticky sessions. The response, however, is still written onto the
+ * HTTP connection of the node that accepted the call, so {@link McpToolResponse} must run on that
+ * same node: the connections between {@link McpToolRequest} and {@link McpToolResponse} must not
+ * be load-balanced. This is the same constraint {@code HandleHttpRequest}/{@code HandleHttpResponse}
+ * have with {@code StandardHttpContextMap}; {@link McpToolResponse} routes a FlowFile it cannot
+ * match to a locally pending invocation to {@code failure} instead of dropping it silently.
  */
 @Tags({"mcp", "model context protocol", "ai", "agent", "flow-tool"})
-@CapabilityDescription("Hosts an embedded MCP server (Streamable HTTP) and mediates request/response "
-        + "correlation between MCP tool calls and the NiFi flow that fulfills them, via McpToolRequest "
-        + "and McpToolResponse processors. Single-node by default: a tools/call can only be completed by "
-        + "the node that received it, unless an optional Internal SSL Context Service is configured to "
-        + "push results back across nodes (see property description).")
+@CapabilityDescription("Hosts an embedded, stateless MCP server (Streamable HTTP, no sessions) and mediates "
+        + "request/response correlation between MCP tool calls and the NiFi flow that fulfills them, via "
+        + "McpToolRequest and McpToolResponse processors. On a cluster any node can accept a tools/call, but "
+        + "the McpToolResponse that completes it must run on the same node that received it, so the "
+        + "connections between McpToolRequest and McpToolResponse must not be load-balanced.")
 public class StandardMcpServerService extends AbstractControllerService implements McpServerService {
 
     public static final PropertyDescriptor MCP_BIND_ADDRESS = new PropertyDescriptor.Builder()
@@ -111,65 +91,15 @@ public class StandardMcpServerService extends AbstractControllerService implemen
             .addValidator(StandardValidators.POSITIVE_LONG_VALIDATOR)
             .build();
 
-    public static final PropertyDescriptor THIS_NODE_ADDRESS = new PropertyDescriptor.Builder()
-            .name("this-node-address")
-            .displayName("This Node's Address")
-            .description("The address other cluster nodes would use to reach this one - what "
-                    + "McpToolRequest stamps onto each invocation's FlowFile so a completion elsewhere "
-                    + "in the cluster knows where to push the result. Defaults to the JVM's own "
-                    + "hostname, which is normally correct without changing it; only single-node "
-                    + "deployments can safely ignore this property entirely.")
-            .required(true)
-            .defaultValue("${hostname()}")
-            .expressionLanguageSupported(ExpressionLanguageScope.ENVIRONMENT)
-            .addValidator(StandardValidators.NON_EMPTY_VALIDATOR)
-            .build();
-
-    public static final PropertyDescriptor INTERNAL_SSL_CONTEXT_SERVICE = new PropertyDescriptor.Builder()
-            .name("internal-ssl-context-service")
-            .displayName("Internal SSL Context Service (optional)")
-            .description("Optional SSLContextService/SSLContextProvider used to secure a second, "
-                    + "internal-only Jetty connector that other cluster nodes push a tool's result to "
-                    + "when the node that completes the flow isn't the one that received the original "
-                    + "MCP call (e.g. a load-balanced connection between McpToolRequest and "
-                    + "McpToolResponse). The connector requires a client certificate trusted by this "
-                    + "service's truststore for every request - point it at the same keystore/truststore "
-                    + "already securing this NiFi cluster's own inter-node traffic to restrict pushes to "
-                    + "other cluster nodes. Leave unset for single-node deployments, or when downstream "
-                    + "connections are never load-balanced across nodes - this service then behaves "
-                    + "exactly as it does without this property, with no second port opened.")
-            .required(false)
-            .identifiesControllerService(SSLContextProvider.class)
-            .build();
-
-    public static final PropertyDescriptor INTERNAL_COMPLETION_PORT = new PropertyDescriptor.Builder()
-            .name("internal-completion-port")
-            .displayName("Internal Completion Port")
-            .description("Only used when Internal SSL Context Service is set. TCP port the internal, "
-                    + "mutually-authenticated connector listens on for cross-node result pushes - must be "
-                    + "the same port number on every node, since a node pushes to another node's address "
-                    + "on this same port.")
-            .required(true)
-            .defaultValue("8980")
-            .addValidator(StandardValidators.PORT_VALIDATOR)
-            .dependsOn(INTERNAL_SSL_CONTEXT_SERVICE)
-            .build();
-
     private static final List<PropertyDescriptor> PROPERTY_DESCRIPTORS = List.of(MCP_BIND_ADDRESS, MCP_HTTP_PORT,
-            INVOCATION_TIMEOUT_MILLIS, THIS_NODE_ADDRESS, INTERNAL_SSL_CONTEXT_SERVICE, INTERNAL_COMPLETION_PORT);
+            INVOCATION_TIMEOUT_MILLIS);
 
-    private static final String INTERNAL_COMPLETION_PATH = "/mcp-internal/complete";
-
-    private final ObjectMapper jacksonMapper = new ObjectMapper();
     private final McpInvocationRegistry registry = new McpInvocationRegistry();
 
     private volatile Server jettyServer;
-    private volatile McpSyncServer mcpServer;
+    private volatile McpStatelessSyncServer mcpServer;
     private volatile McpJsonMapper mcpJsonMapper;
     private volatile long invocationTimeoutMillis;
-    private volatile String localNodeAddress;
-    private volatile int internalCompletionPort;
-    private volatile HttpClient internalHttpClient;
 
     @Override
     protected List<PropertyDescriptor> getSupportedPropertyDescriptors() {
@@ -181,21 +111,16 @@ public class StandardMcpServerService extends AbstractControllerService implemen
         final String bindAddress = context.getProperty(MCP_BIND_ADDRESS).getValue();
         final int port = context.getProperty(MCP_HTTP_PORT).asInteger();
         invocationTimeoutMillis = context.getProperty(INVOCATION_TIMEOUT_MILLIS).asLong();
-        localNodeAddress = context.getProperty(THIS_NODE_ADDRESS).evaluateAttributeExpressions().getValue();
-        // asControllerService(...) on an unconfigured optional property returns null - the standard
-        // NiFi idiom for "this dependency wasn't wired", no need to check getValue() first.
-        final SSLContextProvider internalSslContextService =
-                context.getProperty(INTERNAL_SSL_CONTEXT_SERVICE).asControllerService(SSLContextProvider.class);
 
         mcpJsonMapper = new JacksonMcpJsonMapper(tools.jackson.databind.json.JsonMapper.builder().build());
 
-        final HttpServletStreamableServerTransportProvider transportProvider =
-                HttpServletStreamableServerTransportProvider.builder()
-                        .mcpEndpoint("/mcp")
+        final HttpServletStatelessServerTransport transport =
+                HttpServletStatelessServerTransport.builder()
+                        .messageEndpoint("/mcp")
                         .jsonMapper(mcpJsonMapper)
                         .build();
 
-        mcpServer = McpServer.sync(transportProvider)
+        mcpServer = McpServer.sync(transport)
                 .serverInfo("nifi-mcp-flow-service", "0.1.0")
                 .instructions("Each tool here is backed directly by a NiFi flow. Calling a tool emits a "
                         + "FlowFile for that flow to process and blocks for its response - there is no "
@@ -208,46 +133,15 @@ public class StandardMcpServerService extends AbstractControllerService implemen
 
         jettyServer = new Server();
 
-        final ServletContextHandler publicHandler = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
-        publicHandler.setContextPath("/");
-        publicHandler.addServlet(new ServletHolder(transportProvider), "/mcp/*");
+        final ServletContextHandler handler = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
+        handler.setContextPath("/");
+        handler.addServlet(new ServletHolder(transport), "/mcp/*");
+        jettyServer.setHandler(handler);
 
-        final ServerConnector publicConnector = new ServerConnector(jettyServer);
-        publicConnector.setHost(bindAddress);
-        publicConnector.setPort(port);
-        jettyServer.addConnector(publicConnector);
-
-        if (internalSslContextService == null) {
-            internalHttpClient = null;
-            jettyServer.setHandler(publicHandler);
-        } else {
-            final int configuredInternalPort = context.getProperty(INTERNAL_COMPLETION_PORT).asInteger();
-            internalCompletionPort = configuredInternalPort;
-            publicConnector.setName("public");
-            publicHandler.setVirtualHosts(List.of("@public"));
-
-            final SslContextFactory.Server sslFactory = new SslContextFactory.Server();
-            sslFactory.setSslContext(internalSslContextService.createContext());
-            sslFactory.setNeedClientAuth(true);
-
-            final ServerConnector internalConnector = new ServerConnector(jettyServer, sslFactory);
-            internalConnector.setHost(bindAddress);
-            internalConnector.setPort(configuredInternalPort);
-            internalConnector.setName("internal");
-            jettyServer.addConnector(internalConnector);
-
-            final ServletContextHandler internalHandler = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
-            internalHandler.setContextPath("/");
-            internalHandler.addServlet(new ServletHolder(new InternalCompletionServlet()), INTERNAL_COMPLETION_PATH);
-            internalHandler.setVirtualHosts(List.of("@internal"));
-
-            jettyServer.setHandler(new ContextHandlerCollection(publicHandler, internalHandler));
-
-            internalHttpClient = HttpClient.newBuilder()
-                    .sslContext(internalSslContextService.createContext())
-                    .connectTimeout(Duration.ofSeconds(5))
-                    .build();
-        }
+        final ServerConnector connector = new ServerConnector(jettyServer);
+        connector.setHost(bindAddress);
+        connector.setPort(port);
+        jettyServer.addConnector(connector);
 
         jettyServer.start();
 
@@ -264,15 +158,11 @@ public class StandardMcpServerService extends AbstractControllerService implemen
             jettyServer.stop();
             jettyServer = null;
         }
-        if (internalHttpClient != null) {
-            internalHttpClient.close();
-            internalHttpClient = null;
-        }
     }
 
     @Override
-    public String localNodeAddress() {
-        return localNodeAddress;
+    public String localNodeIdentifier() {
+        return getNodeTypeProvider().getCurrentNode().orElse(null);
     }
 
     @Override
@@ -299,7 +189,7 @@ public class StandardMcpServerService extends AbstractControllerService implemen
 
         final SyncToolSpecification spec = SyncToolSpecification.builder()
                 .tool(toolDef)
-                .callHandler((exchange, request) -> handleToolCall(toolName, hasOutputSchema, request.arguments()))
+                .callHandler((transportContext, request) -> handleToolCall(toolName, hasOutputSchema, request.arguments()))
                 .build();
 
         mcpServer.addTool(spec);
@@ -360,7 +250,7 @@ public class StandardMcpServerService extends AbstractControllerService implemen
 
     @Override
     public void deregisterTool(final String toolName) {
-        // McpSyncServer.removeTool(String) confirmed against mcp-core 2.0.1 (javap on the actual
+        // McpStatelessSyncServer.removeTool(String) confirmed against mcp-core 2.0.1 (javap on the actual
         // jar) - mirrors addTool(SyncToolSpecification) as assumed, no signature surprises here.
         mcpServer.removeTool(toolName);
         registry.deregisterToolQueue(toolName);
@@ -372,65 +262,9 @@ public class StandardMcpServerService extends AbstractControllerService implemen
     }
 
     @Override
-    public void completeInvocation(final String correlationId, final String originNode, final String responseJson,
-                                    final boolean isError, final boolean structuredContent) {
-        final boolean completedLocally = registry.complete(correlationId, responseJson, isError, structuredContent);
-        if (!completedLocally && internalHttpClient != null && originNode != null && !originNode.isBlank()) {
-            // Nothing pending in this node's own registry - either this correlation id belongs to
-            // an invocation that started on a different cluster node (originNode says which one),
-            // or it already timed out locally (in which case the push below lands on a node with
-            // nothing left waiting for it either - a harmless no-op, not an error).
-            pushCompletionToNode(originNode, correlationId, responseJson, isError, structuredContent);
-        }
-    }
-
-    /** Called from {@link #completeInvocation} when this node has nothing pending locally. */
-    private void pushCompletionToNode(final String targetNode, final String correlationId, final String responseJson,
-                                       final boolean isError, final boolean structuredContent) {
-        try {
-            final String json = jacksonMapper.writeValueAsString(Map.of(
-                    "correlationId", correlationId, "responseJson", responseJson,
-                    "isError", isError, "structuredContent", structuredContent));
-            final HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create("https://" + targetNode + ":" + internalCompletionPort + INTERNAL_COMPLETION_PATH))
-                    .timeout(Duration.ofSeconds(10))
-                    .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
-                    .build();
-            internalHttpClient.send(request, HttpResponse.BodyHandlers.discarding());
-        } catch (final IOException e) {
-            getLogger().warn("Failed pushing completion for correlation id {} to node {}: {}",
-                    new Object[]{correlationId, targetNode, describeError(e)});
-        } catch (final InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    /**
-     * Receives a push from another cluster node's {@link #pushCompletionToNode} and completes the
-     * invocation locally - the counterpart, on the origin node, to that method.
-     */
-    private final class InternalCompletionServlet extends HttpServlet {
-        @Override
-        protected void doPost(final HttpServletRequest req, final HttpServletResponse resp) throws IOException {
-            final String body = new String(req.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            try {
-                // Catches both a malformed body (JsonProcessingException, a checked IOException -
-                // NOT a RuntimeException, easy to miss) and a well-formed-but-incomplete one (a
-                // missing field's get(...) returns null, and .asText()/.asBoolean() on that NPEs) -
-                // either way this is a bad request, not a server error, and Jetty's default
-                // uncaught-exception handling would otherwise turn it into a 500 with a stack trace
-                // in the response body (confirmed by actually sending malformed JSON at this
-                // endpoint - see README/article for the live cluster test this came from).
-                final JsonNode node = jacksonMapper.readTree(body);
-                registry.complete(node.get("correlationId").asText(), node.get("responseJson").asText(),
-                        node.get("isError").asBoolean(), node.get("structuredContent").asBoolean());
-                resp.setStatus(HttpServletResponse.SC_NO_CONTENT);
-            } catch (final Exception e) {
-                getLogger().warn("Failed to process an internal completion push: {}", new Object[]{describeError(e)});
-                resp.setStatus(HttpServletResponse.SC_BAD_REQUEST);
-            }
-        }
+    public boolean completeInvocation(final String correlationId, final String responseJson, final boolean isError,
+                                      final boolean structuredContent) {
+        return registry.complete(correlationId, responseJson, isError, structuredContent);
     }
 
     private static String describeError(final Throwable t) {

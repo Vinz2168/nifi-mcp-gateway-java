@@ -13,8 +13,8 @@ the direction you need:
    tool.* The other direction: a NiFi flow you build on the canvas *becomes* an MCP tool. A
    Controller Service (`StandardMcpServerService`) hosts the embedded MCP server; a processor
    pair (`McpToolRequest`/`McpToolResponse`) lets any flow - a query, a transformation, a call to
-   another system - serve as that tool's implementation, with optional multi-node cluster
-   support. Documented in
+   another system - serve as that tool's implementation, cluster-ready via a stateless MCP
+   endpoint. Documented in
    **[`nifi-mcp-flow-gateway/README.md`](nifi-mcp-flow-gateway/README.md)**.
 3. **`nifi-mcp-client` / `nifi-mcp-client-nar`** - *NiFi as an MCP client.* The opposite
    direction again: a flow *consumes* any remote MCP server (Streamable HTTP, legacy SSE or a
