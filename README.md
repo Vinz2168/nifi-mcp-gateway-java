@@ -22,6 +22,16 @@ the direction you need:
    the `InvokeMcpServer` processor calls tools, reads resources and gets prompts per FlowFile.
    Documented in **[`nifi-mcp-client/README.md`](nifi-mcp-client/README.md)**.
 
+## Agent skill
+
+[`skills/nifi-mcp-gateway/SKILL.md`](skills/nifi-mcp-gateway/SKILL.md) is an agent skill that
+tells an AI agent when and how to use the gateway's tools safely (phases, dry run, revisions,
+flow-as-code). To install it for Claude Code:
+
+```bash
+cp -r skills/nifi-mcp-gateway ~/.claude/skills/
+```
+
 ## Capability 1: embedded MCP server (ReportingTask)
 
 Not a ControllerService: NiFi Python doesn't support Controller Services at all, and even in
