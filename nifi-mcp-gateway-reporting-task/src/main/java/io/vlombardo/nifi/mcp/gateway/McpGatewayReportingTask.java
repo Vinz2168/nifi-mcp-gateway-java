@@ -12,6 +12,8 @@ import org.apache.nifi.annotation.documentation.Tags;
 import org.apache.nifi.annotation.lifecycle.OnScheduled;
 import org.apache.nifi.annotation.lifecycle.OnStopped;
 import org.apache.nifi.components.PropertyDescriptor;
+import org.apache.nifi.components.ValidationContext;
+import org.apache.nifi.components.ValidationResult;
 import org.apache.nifi.controller.ConfigurationContext;
 import org.apache.nifi.processor.util.StandardValidators;
 import org.apache.nifi.reporting.AbstractReportingTask;
@@ -23,7 +25,10 @@ import org.eclipse.jetty.server.Server;
 import org.eclipse.jetty.server.ServerConnector;
 
 import javax.net.ssl.SSLContext;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Embeds a Model Context Protocol server inside NiFi. On {@link OnScheduled} it builds an
@@ -68,8 +73,10 @@ public class McpGatewayReportingTask extends AbstractReportingTask {
             .description("Supplies the client certificate used to authenticate (mTLS) against this NiFi "
                     + "instance's own REST API, and the truststore used to trust its server certificate. "
                     + "The certificate's DN must be granted NiFi access policies for whatever this task's "
-                    + "tools need to read (or write, if you add write tools later).")
-            .required(true)
+                    + "tools need to read (or write, if you add write tools later). "
+                    + "Required when the NiFi API Base URL is https://; may be left unset for an "
+                    + "unsecured http:// NiFi (e.g. a local development instance).")
+            .required(false)
             .identifiesControllerService(SSLContextProvider.class)
             .build();
 
@@ -160,15 +167,35 @@ public class McpGatewayReportingTask extends AbstractReportingTask {
         return PROPERTY_DESCRIPTORS;
     }
 
+    @Override
+    protected Collection<ValidationResult> customValidate(final ValidationContext context) {
+        final List<ValidationResult> results = new ArrayList<>();
+        final String url = context.getProperty(NIFI_API_BASE_URL).getValue();
+        if (isHttps(url) && !context.getProperty(SSL_CONTEXT_SERVICE).isSet()) {
+            results.add(new ValidationResult.Builder()
+                    .subject(SSL_CONTEXT_SERVICE.getDisplayName())
+                    .valid(false)
+                    .explanation("an SSL Context Service is required when the NiFi API Base URL uses https://")
+                    .build());
+        }
+        return results;
+    }
+
+    static boolean isHttps(final String url) {
+        return url != null && url.trim().toLowerCase(Locale.ROOT).startsWith("https://");
+    }
+
     @OnScheduled
     public void onScheduled(final ConfigurationContext context) throws Exception {
         final String apiBaseUrl = context.getProperty(NIFI_API_BASE_URL).getValue();
         final String bindAddress = context.getProperty(MCP_BIND_ADDRESS).getValue();
         final int port = context.getProperty(MCP_HTTP_PORT).asInteger();
 
-        final SSLContextProvider sslContextProvider =
-                context.getProperty(SSL_CONTEXT_SERVICE).asControllerService(SSLContextProvider.class);
-        final SSLContext sslContext = sslContextProvider.createContext();
+        // Plain http:// (unsecured NiFi): no SSL Context Service, no client certificate.
+        final SSLContextProvider sslContextProvider = context.getProperty(SSL_CONTEXT_SERVICE).isSet()
+                ? context.getProperty(SSL_CONTEXT_SERVICE).asControllerService(SSLContextProvider.class)
+                : null;
+        final SSLContext sslContext = sslContextProvider == null ? null : sslContextProvider.createContext();
 
         // Jackson 2 mapper: only for our own NiFi REST JSON parsing (NiFiApiClient), unrelated
         // to the MCP SDK's own JSON handling below.
