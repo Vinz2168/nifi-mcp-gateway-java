@@ -37,10 +37,12 @@ public class NiFiApiClient {
     public NiFiApiClient(final String baseUrl, final SSLContext sslContext, final ObjectMapper mapper) {
         this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
         this.mapper = mapper;
-        this.httpClient = HttpClient.newBuilder()
-                .sslContext(sslContext)
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
+        // sslContext is null for an unsecured http:// NiFi: the JDK default is used (and unused).
+        final HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10));
+        if (sslContext != null) {
+            builder.sslContext(sslContext);
+        }
+        this.httpClient = builder.build();
     }
 
     // ===== Read-only: core =====

@@ -238,6 +238,14 @@ cp nifi-mcp-gateway-nar/target/*.nar $NIFI_HOME/nar_extensions/
 No restart needed - NiFi's `NarAutoLoader` picks it up live. It shows up as "McpGatewayReportingTask"
 under Controller Settings → Reporting Tasks → Add.
 
+## Unsecured NiFi over plain HTTP (development)
+
+For a local, unsecured NiFi (`nifi.web.http.port` set, no HTTPS, no login) set **NiFi API Base
+URL** to `http://127.0.0.1:8080/nifi-api` and leave **SSL Context Service** unset: it is only
+required when the URL is `https://` (the task is invalid otherwise). There is no NiFi-side
+authorization in this mode, so **Enable Write Operations**, phases and dry run are the only
+guards: keep the MCP endpoint bound to `127.0.0.1`. Tested against NiFi 2.13.0.
+
 ## mTLS setup (the part that needs a human decision, not just code)
 
 You need an identity NiFi will recognize when this task calls back into itself:

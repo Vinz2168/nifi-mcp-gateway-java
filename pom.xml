@@ -46,7 +46,7 @@
 
         <!-- Target NiFi version. NiFi 2.x requires Java 21+; bump this to whatever
              version you actually run (2.9.0 confirmed present on Maven Central as of Sept 2026). -->
-        <nifi.version>2.9.0</nifi.version>
+        <nifi.version>2.13.0</nifi.version>
 
         <!-- Official MCP Java SDK (modelcontextprotocol/java-sdk). Verify this is
              still the latest release on Maven Central before building. -->
@@ -54,12 +54,14 @@
 
         <!-- Jetty 12 / EE10 is required because HttpServletStreamableServerTransportProvider
              is built against jakarta.servlet (Jakarta EE 9+), not javax.servlet. -->
-        <!-- Pinned to match NiFi 2.9.0's own bundled Jetty exactly (12.1.8, EE11), confirmed by
+        <!-- Pinned to match the target NiFi's own bundled Jetty exactly (EE11; 12.1.8 was confirmed for 2.9.0 by
              running this inside the actual NiFi docker image - see README.md "Known unknowns".
              A mismatched Jetty major/EE line here caused a NoSuchMethodError at runtime even
              though this project's own dependency tree was internally consistent, because NiFi's
              framework classloader chain already provides Jetty classes that shadow ours. -->
-        <jetty.version>12.1.8</jetty.version>
+        <!-- NiFi 2.13.0 bundles Jetty 12.1.15 (jetty.version in org.apache.nifi:nifi:2.13.0's pom).
+             For NiFi 2.9.0 use 12.1.8. -->
+        <jetty.version>12.1.15</jetty.version>
 
         <jackson.version>2.18.2</jackson.version>
         <!-- Same version the MCP SDK's mcp-json-jackson3 resolves to; bump together with the SDK. -->
